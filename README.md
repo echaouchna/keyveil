@@ -34,31 +34,31 @@ Callers authenticate with scoped **virtual keys** or native **GCP Service Accoun
 
 ```mermaid
 flowchart LR
-    subgraph Callers["Untrusted Callers (Zero Real Secrets)"]
-        C1(["AI Agent / CLI<br/>Virtual Key kvk_..."])
-        C2(["Cloud Run / GKE<br/>GCP SA OIDC JWT"])
+    subgraph Callers["Untrusted Callers · Zero Real Secrets"]
+        C1(["AI Agent / CLI<br/>Virtual Key kvk_..."]):::caller
+        C2(["Cloud Run / GKE<br/>GCP SA OIDC JWT"]):::caller
     end
 
-    subgraph Keyveil["Keyveil (~4.7 MB Pure-Rust Binary)"]
+    subgraph Keyveil["Keyveil · ~4.7 MB Pure-Rust Binary"]
         direction TB
-        S1["1. Path Guard<br/>Blocks .., %2e, %00, \\"]
-        S2{"2. Stateless Auth<br/>Constant-Time SHA-256<br/>or RS256 Google JWKS"}
-        S3["3. Magic Router & Policy<br/>Methods · Path Globs · Rate Limit"]
-        S4["4. Strip & Inject<br/>Drop Caller Key & Cookies<br/>Zero-Copy Stream · Scrub 4xx/5xx"]
+        S1["1. Path Guard<br/>Blocks .., %2e, %00, \\"]:::guard
+        S2{"2. Stateless Auth<br/>Constant-Time SHA-256<br/>or RS256 Google JWKS"}:::auth
+        S3["3. Magic Router & Policy<br/>Methods · Path Globs · Rate Limit"]:::core
+        S4["4. Strip & Inject<br/>Drop Caller Key & Cookies<br/>Zero-Copy Stream · Scrub 4xx/5xx"]:::core
         S1 --> S2 --> S3 --> S4
     end
 
     subgraph Secrets["Zeroized Single-Flight Cache"]
-        SM[("GCP Secret Manager<br/>env:// · file://")]
-        OA["OAuth2 Token Exchange<br/>client_credentials"]
+        SM[("GCP Secret Manager<br/>env:// · file://")]:::secret
+        OA["OAuth2 Token Exchange<br/>client_credentials"]:::oauth
         SM --> OA
     end
 
-    subgraph Upstreams["Allowlisted Upstreams (rustls)"]
-        U1["OpenAI / Anthropic"]
-        U2["MS Graph / SharePoint"]
-        U3["Salesforce / SAP OData"]
-        U4["GitLab / Oracle ORDS"]
+    subgraph Upstreams["Allowlisted Upstreams · rustls"]
+        U1["OpenAI / Anthropic"]:::upstream
+        U2["MS Graph / SharePoint"]:::upstream
+        U3["Salesforce / SAP OData"]:::upstream
+        U4["GitLab / Oracle ORDS"]:::upstream
     end
 
     C1 --> S1
@@ -70,6 +70,19 @@ flowchart LR
     S4 --> U2
     S4 --> U3
     S4 --> U4
+
+    classDef caller fill:#d97706,stroke:#fbbf24,stroke-width:2px,color:#ffffff,font-weight:bold
+    classDef guard fill:#be123c,stroke:#fb7185,stroke-width:2px,color:#ffffff,font-weight:bold
+    classDef auth fill:#4f46e5,stroke:#818cf8,stroke-width:2px,color:#ffffff,font-weight:bold
+    classDef core fill:#0284c7,stroke:#38bdf8,stroke-width:2px,color:#ffffff,font-weight:bold
+    classDef secret fill:#7c3aed,stroke:#c4b5fd,stroke-width:2px,color:#ffffff,font-weight:bold
+    classDef oauth fill:#9333ea,stroke:#d8b4fe,stroke-width:2px,color:#ffffff,font-weight:bold
+    classDef upstream fill:#059669,stroke:#34d399,stroke-width:2px,color:#ffffff,font-weight:bold
+
+    style Callers fill:rgba(245,158,11,0.12),stroke:#f59e0b,stroke-width:2px
+    style Keyveil fill:rgba(56,189,248,0.12),stroke:#38bdf8,stroke-width:2px
+    style Secrets fill:rgba(167,139,250,0.12),stroke:#a78bfa,stroke-width:2px
+    style Upstreams fill:rgba(16,185,129,0.12),stroke:#10b981,stroke-width:2px
 ```
 
 ### Pure Magic Routing & Per-Caller Secret Isolation
@@ -78,13 +91,20 @@ When a caller is bound to a single service, they need **zero URL changes** — t
 
 ```mermaid
 flowchart LR
-    A(["Alice<br/>Bearer kvk_alice..."]) -->|POST /v1/chat/completions| K{"Keyveil<br/>Caller -> Route -> Secret"}
-    B(["Bob<br/>Bearer kvk_bob..."]) -->|GET /v1/models| K
-    C(["CI Service Account<br/>Bearer Google-OIDC-JWT"]) -->|GET /gitlab/api/v4/projects| K
+    A(["Alice<br/>Bearer kvk_alice..."]):::alice -->|POST /v1/chat/completions| K{"Keyveil<br/>Caller -> Route -> Secret"}:::hub
+    B(["Bob<br/>Bearer kvk_bob..."]):::bob -->|GET /v1/models| K
+    C(["CI Service Account<br/>Bearer Google-OIDC-JWT"]):::ci -->|GET /gitlab/api/v4/projects| K
 
-    K -->|"Inject gcp://openai-alice<br/>Allow POST /v1/chat/*"| O["api.openai.com"]
+    K -->|"Inject gcp://openai-alice<br/>Allow POST /v1/chat/*"| O["api.openai.com"]:::openai
     K -->|"Inject gcp://openai-bob<br/>Allow GET /v1/models"| O
-    K -->|"Inject PRIVATE-TOKEN<br/>Deny .../variables/**"| G["gitlab.example.com"]
+    K -->|"Inject PRIVATE-TOKEN<br/>Deny .../variables/**"| G["gitlab.example.com"]:::gitlab
+
+    classDef alice fill:#db2777,stroke:#f472b6,stroke-width:2px,color:#ffffff,font-weight:bold
+    classDef bob fill:#d97706,stroke:#fbbf24,stroke-width:2px,color:#ffffff,font-weight:bold
+    classDef ci fill:#7c3aed,stroke:#c4b5fd,stroke-width:2px,color:#ffffff,font-weight:bold
+    classDef hub fill:#0284c7,stroke:#38bdf8,stroke-width:2px,color:#ffffff,font-weight:bold
+    classDef openai fill:#059669,stroke:#34d399,stroke-width:2px,color:#ffffff,font-weight:bold
+    classDef gitlab fill:#ea580c,stroke:#fb923c,stroke-width:2px,color:#ffffff,font-weight:bold
 ```
 
 ### Opt-In Passkey Admin Control Plane
@@ -92,26 +112,54 @@ flowchart LR
 Disabled by default (`admin.enabled: false`). When opted in, Keyveil serves a hardware-backed **WebAuthn Passkey** Admin UI (`/_keyveil/admin`) with pluggable persistence and optional **write-only** secret rotation:
 
 ```mermaid
+%%{init: {
+  'theme': 'base',
+  'themeVariables': {
+    'primaryColor': '#0284c7',
+    'primaryTextColor': '#ffffff',
+    'primaryBorderColor': '#38bdf8',
+    'lineColor': '#38bdf8',
+    'secondaryColor': '#4f46e5',
+    'tertiaryColor': '#0f172a',
+    'actorBkg': '#4f46e5',
+    'actorBorder': '#818cf8',
+    'actorTextColor': '#ffffff',
+    'actorLineColor': '#64748b',
+    'signalColor': '#38bdf8',
+    'noteBkgColor': '#0f766e',
+    'noteTextColor': '#ffffff',
+    'noteBorderColor': '#2dd4bf',
+    'activationBkgColor': '#0284c7',
+    'activationBorderColor': '#38bdf8'
+  }
+}}%%
 sequenceDiagram
     autonumber
     actor Admin as Admin (Touch ID / Face ID / YubiKey)
     participant UI as Keyveil Admin (/_keyveil/admin)
-    participant Store as Opt-In Store (memory / file / GCP SM / db)
+    participant Store as Opt-In Store (file / GCP SM / db)
     participant SM as Secret Backend (Write-Only)
 
-    Admin->>UI: Open one-time bootstrap link (first run) or Sign In
-    UI-->>Admin: 32-byte single-use WebAuthn challenge
-    Admin->>UI: Signed ES256 / RS256 Passkey assertion
-    UI-->>Admin: HMAC HttpOnly SameSite=Strict cookie + CSRF token
-
-    Admin->>UI: Add Backend / Create Virtual Key / Rotate Secret (+ CSRF)
-    opt admin.allow_secret_writes = true
-        UI->>SM: Create / addVersion (write-only, never read back)
-        Note over UI: Immediately evicts cached secret URI
+    rect rgba(79, 70, 229, 0.14)
+        Admin->>UI: Open one-time bootstrap link or Sign In
+        UI-->>Admin: 32-byte single-use WebAuthn challenge
+        Admin->>UI: Signed ES256 / RS256 Passkey assertion
+        UI-->>Admin: HMAC HttpOnly SameSite=Strict cookie + CSRF token
     end
-    UI->>Store: Persist config & Passkey public keys atomically
-    Note over UI: Atomic live hot-reload (zero dropped requests)
-    UI-->>Admin: Show new Virtual Key ONCE (only SHA-256 stored)
+
+    rect rgba(124, 58, 237, 0.14)
+        Admin->>UI: Add Backend / Create Virtual Key / Rotate Secret (+ CSRF)
+        opt admin.allow_secret_writes = true
+            UI->>SM: Create / addVersion (write-only, never read back)
+            Note over UI,SM: Immediately evicts cached secret URI
+        end
+    end
+
+    rect rgba(5, 150, 105, 0.14)
+        UI->>Store: Persist config & Passkey public keys atomically
+        Note over UI,Store: Atomic live hot-reload (zero dropped requests)
+        UI-->>Admin: Show new Virtual Key ONCE (only SHA-256 stored)
+    end
 ```
 
 ---
