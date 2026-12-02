@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # --- Stage 1: Build a static pure-Rust binary (zero OpenSSL, zero glibc runtime) ---
-FROM rust:1.85-alpine AS builder
+FROM rust:alpine AS builder
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 
@@ -11,7 +11,8 @@ RUN mkdir -p src/ui && \
     echo "fn main() {}" > src/main.rs && \
     echo "" > src/lib.rs && \
     echo "" > src/ui/index.html && \
-    cargo build --release --locked || cargo build --release && \
+    echo "" > src/ui/admin.html && \
+    cargo build --release && \
     rm -rf src
 
 # Build Keyveil
