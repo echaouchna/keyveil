@@ -1,6 +1,8 @@
+pub mod envelope;
 pub mod gcp;
 pub mod local;
 pub mod oauth2;
+pub mod postgres;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -63,13 +65,19 @@ pub struct SecretStore {
 }
 
 impl SecretStore {
-    /// Build a `SecretStore` with the built-in providers (`gcp`, `env`, `file`, `static`).
+    /// Build a `SecretStore` with the built-in providers (`gcp`, `pg`, `env`, `file`, `static`).
     pub fn from_config(cfg: &SecretsConfig, metrics: Arc<Metrics>) -> Self {
         let mut providers: HashMap<&'static str, Arc<dyn SecretProvider>> = HashMap::new();
         providers.insert(
             "gcp",
             Arc::new(gcp::GcpSecretManagerProvider::new(cfg.gcp.clone())),
         );
+        if let Some(ref pg_cfg) = cfg.postgres {
+            providers.insert(
+                "pg",
+                postgres::create_postgres_provider(pg_cfg.clone(), cfg.gcp.clone()),
+            );
+        }
         providers.insert("env", Arc::new(local::EnvSecretProvider));
         providers.insert("file", Arc::new(local::FileSecretProvider));
         providers.insert("static", Arc::new(local::StaticSecretProvider));

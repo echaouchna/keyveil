@@ -46,6 +46,7 @@ Once the service is resolved:
 | `gcp://` (shorthand) | `gcp://openai-api-key` | Uses `secrets.gcp.default_project` and version `latest` |
 | `gcp://` (versioned) | `gcp://openai-api-key:3` | Pinned Secret Manager version `3` |
 | `gcp://` (full resource) | `gcp://projects/my-proj/secrets/my-key/versions/latest` | Cross-project secret access |
+| `pg://` (encrypted DB) | `pg://openai-api-key` or `pg://openai-api-key:2` | Opt-in PostgreSQL AES-256-GCM envelope vault (`--features postgres`) |
 | `env://` | `env://OPENAI_API_KEY` | Process environment variable |
 | `file://` | `file:///run/secrets/api_key` | Kubernetes CSI / Docker secret mount (trailing `\r\n` trimmed) |
 | `static://` | `static://dev-only-token` | Dev/testing only (logs startup warning) |
@@ -151,4 +152,28 @@ admin:
     secret: "keyveil-admin-state"
     # type: db                                             # opt-in pure-Rust embedded DB (requires `--features db`)
     # path: "/var/lib/keyveil/keyveil.db"
+    # type: postgres                                       # opt-in HA Postgres state store (requires `--features postgres`)
+```
+
+---
+
+## Opt-In PostgreSQL Envelope-Encrypted Vault (`secrets.postgres`)
+
+Compile with `--features postgres` (pure Rust `tokio-postgres` + `rustls`, zero OpenSSL / `libpq`):
+
+```yaml
+secrets:
+  postgres:
+    url_env: "KEYVEIL_POSTGRES_URL" # postgres://user:pass@host:5432/keyveil
+    ssl_mode: require               # "require" (default, rustls) or "disable" (local dev only)
+    kek:
+      # Option 1: External 256-bit master key from env (`keyveil master-keygen`)
+      type: master_key_env
+      env: "KEYVEIL_MASTER_KEY"
+      kek_id: "env-v1"
+      # previous_envs: { "env-v0": "KEYVEIL_MASTER_KEY_OLD" }
+
+      # Option 2: Google Cloud KMS HSM (root key never leaves Google KMS)
+      # type: gcp_kms
+      # key_resource: "projects/my-proj/locations/europe-west1/keyRings/keyveil/cryptoKeys/kek"
 ```

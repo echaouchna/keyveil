@@ -233,7 +233,8 @@ impl GcpSecretManagerProvider {
         }
     }
 
-    async fn access_token(&self) -> Result<Zeroizing<String>, KeyveilError> {
+    /// Acquire a cached GCP OAuth2 access token (used by Secret Manager and Cloud KMS).
+    pub async fn access_token(&self) -> Result<Zeroizing<String>, KeyveilError> {
         let mut guard = self.token_cache.lock().await;
         if let Some(ref cached) = *guard {
             if cached.expires_at > Instant::now() + TOKEN_REFRESH_MARGIN {

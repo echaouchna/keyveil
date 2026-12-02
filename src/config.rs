@@ -334,6 +334,9 @@ pub enum AdminStoreConfig {
         /// Path to the embedded database file (e.g. `/var/lib/keyveil/keyveil.db`).
         path: String,
     },
+
+    /// Opt-in PostgreSQL HA state store (uses `secrets.postgres`). Requires `--features postgres`.
+    Postgres,
 }
 
 /// OIDC / JWT verification settings for GCP Service Account authentication.
@@ -403,6 +406,11 @@ pub struct SecretsConfig {
     /// Google Cloud Secret Manager settings.
     #[serde(default)]
     pub gcp: GcpSecretProviderConfig,
+
+    /// Opt-in PostgreSQL envelope-encrypted secret backend (`pg://`) and HA state store.
+    /// Requires compiling Keyveil with `--features postgres`.
+    #[serde(default)]
+    pub postgres: Option<PostgresSecretConfig>,
 }
 
 impl Default for SecretsConfig {
@@ -412,8 +420,109 @@ impl Default for SecretsConfig {
             refresh_cooldown_secs: default_refresh_cooldown_secs(),
             retry_on_401: true,
             gcp: GcpSecretProviderConfig::default(),
+            postgres: None,
         }
     }
+}
+
+/// Opt-in PostgreSQL encrypted secret backend configuration (`pg://`).
+///
+/// Every secret version is encrypted with a fresh random 256-bit DEK using AES-256-GCM
+/// with context-bound AAD (`name` + `version`), and the DEK is wrapped by an external KEK
+/// (env master key or GCP Cloud KMS) that is NEVER stored in Postgres.
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresSecretConfig {
+    /// Environment variable holding the PostgreSQL connection string (default: `"KEYVEIL_POSTGRES_URL"`).
+    /// Preferred over inline `url` so database credentials never live in YAML.
+    #[serde(default = "default_pg_url_env")]
+    pub url_env: String,
+
+    /// Optional inline PostgreSQL URL (strictly for local dev/testing; prefer `url_env` in production).
+    #[serde(default)]
+    pub url: Option<String>,
+
+    /// TLS verification mode for PostgreSQL (`"require"` by default using pure-Rust rustls; `"disable"` for local dev only).
+    #[serde(default)]
+    pub ssl_mode: PostgresSslMode,
+
+    /// External Key Encryption Key (KEK) used to wrap per-secret DEKs. NEVER stored in Postgres.
+    #[serde(default)]
+    pub kek: EnvelopeKekConfig,
+}
+
+impl fmt::Debug for PostgresSecretConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostgresSecretConfig")
+            .field("url_env", &self.url_env)
+            .field("has_inline_url", &self.url.is_some())
+            .field("ssl_mode", &self.ssl_mode)
+            .field("kek", &self.kek)
+            .finish()
+    }
+}
+
+fn default_pg_url_env() -> String {
+    "KEYVEIL_POSTGRES_URL".to_string()
+}
+
+/// TLS mode for the opt-in PostgreSQL connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PostgresSslMode {
+    /// Mandatory TLS using pure-Rust rustls + webpki root CAs (default).
+    #[default]
+    Require,
+    /// Plaintext TCP (strictly for local loopback / Docker dev containers).
+    Disable,
+}
+
+/// External Key Encryption Key (KEK) strategy for Postgres envelope encryption.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EnvelopeKekConfig {
+    /// 256-bit master key loaded from an environment variable (32-byte base64/base64url or 64-char hex).
+    /// Generate one with `keyveil master-keygen`. Never stored in Postgres.
+    MasterKeyEnv {
+        /// Environment variable name holding the active 256-bit KEK (default: `"KEYVEIL_MASTER_KEY"`).
+        #[serde(default = "default_master_key_env")]
+        env: String,
+        /// Logical identifier stored alongside wrapped DEKs to support zero-downtime key rotation (default: `"env-v1"`).
+        #[serde(default = "default_master_kek_id")]
+        kek_id: String,
+        /// Optional previous `kek_id=ENV_VAR` mappings for decrypting older versions during KEK rotation.
+        #[serde(default)]
+        previous_envs: BTreeMap<String, String>,
+    },
+
+    /// Google Cloud KMS CryptoKey (REST v1 over rustls). The root key NEVER leaves Google HSM hardware.
+    GcpKms {
+        /// Full CryptoKey resource name: `projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>`.
+        key_resource: String,
+        /// Override Cloud KMS API endpoint (defaults to `https://cloudkms.googleapis.com`).
+        #[serde(default = "default_gcp_kms_endpoint")]
+        api_endpoint: String,
+    },
+}
+
+impl Default for EnvelopeKekConfig {
+    fn default() -> Self {
+        Self::MasterKeyEnv {
+            env: default_master_key_env(),
+            kek_id: default_master_kek_id(),
+            previous_envs: BTreeMap::new(),
+        }
+    }
+}
+
+fn default_master_key_env() -> String {
+    "KEYVEIL_MASTER_KEY".to_string()
+}
+fn default_master_kek_id() -> String {
+    "env-v1".to_string()
+}
+fn default_gcp_kms_endpoint() -> String {
+    "https://cloudkms.googleapis.com".to_string()
 }
 
 fn default_cache_ttl_secs() -> u64 {
@@ -746,6 +855,7 @@ impl Config {
         let mut seen_prefixes = HashSet::new();
         let mut seen_hosts = HashSet::new();
         let mut uses_gcp_secrets = false;
+        let mut uses_pg_secrets = false;
 
         for (name, svc) in &self.services {
             validate_service_name(name)?;
@@ -756,6 +866,9 @@ impl Config {
                 validate_secret_uri(uri, self.secrets.gcp.default_project.as_deref())?;
                 if uri.starts_with("gcp://") {
                     uses_gcp_secrets = true;
+                }
+                if uri.starts_with("pg://") {
+                    uses_pg_secrets = true;
                 }
             }
 
@@ -871,6 +984,9 @@ impl Config {
                         if uri.starts_with("gcp://") {
                             uses_gcp_secrets = true;
                         }
+                        if uri.starts_with("pg://") {
+                            uses_pg_secrets = true;
+                        }
                     }
                     (None, Some(_)) => {}
                     (None, None) => {
@@ -947,6 +1063,33 @@ impl Config {
             Url::parse(&self.secrets.gcp.api_endpoint).map_err(|e| {
                 KeyveilError::Config(format!("invalid secrets.gcp.api_endpoint: {e}"))
             })?;
+        }
+
+        if (uses_pg_secrets || matches!(self.admin.store, AdminStoreConfig::Postgres))
+            && self.secrets.postgres.is_none()
+        {
+            return Err(KeyveilError::Config(
+                "secrets.postgres must be configured when using pg:// secrets or admin.store.type: postgres"
+                    .to_string(),
+            ));
+        }
+
+        if let Some(ref pg) = self.secrets.postgres {
+            if let EnvelopeKekConfig::GcpKms {
+                ref key_resource,
+                ref api_endpoint,
+            } = pg.kek
+            {
+                if !key_resource.starts_with("projects/") || !key_resource.contains("/cryptoKeys/")
+                {
+                    return Err(KeyveilError::Config(format!(
+                        "invalid GCP KMS key_resource '{key_resource}': expected projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>"
+                    )));
+                }
+                Url::parse(api_endpoint).map_err(|e| {
+                    KeyveilError::Config(format!("invalid GCP KMS api_endpoint: {e}"))
+                })?;
+            }
         }
 
         if self.admin.enabled {
@@ -1146,6 +1289,29 @@ pub fn validate_secret_uri(
             return Err(KeyveilError::Config("empty file:// secret URI".to_string()));
         }
         Ok(())
+    } else if let Some(pg_ref) = uri.strip_prefix("pg://") {
+        let trimmed = pg_ref.trim();
+        let (name, ver) = match trimmed.split_once(':') {
+            Some((n, v)) => (n, Some(v)),
+            None => (trimmed, None),
+        };
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        {
+            return Err(KeyveilError::Config(format!(
+                "invalid pg:// secret name '{name}': use only ASCII letters, digits, '-', '_', '.'"
+            )));
+        }
+        if let Some(v) = ver {
+            if v != "latest" && v.parse::<i32>().map(|n| n <= 0).unwrap_or(true) {
+                return Err(KeyveilError::Config(format!(
+                    "invalid pg:// secret version '{v}': expected 'latest' or positive integer"
+                )));
+            }
+        }
+        Ok(())
     } else if let Some(val) = uri.strip_prefix("static://") {
         if val.is_empty() {
             return Err(KeyveilError::Config(
@@ -1155,7 +1321,7 @@ pub fn validate_secret_uri(
         Ok(())
     } else {
         Err(KeyveilError::Config(format!(
-            "unsupported secret URI '{uri}'; expected one of gcp://, env://, file://, static://"
+            "unsupported secret URI '{uri}'; expected one of gcp://, pg://, env://, file://, static://"
         )))
     }
 }

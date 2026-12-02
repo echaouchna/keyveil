@@ -2,6 +2,9 @@ use keyveil::auth::{generate_virtual_key, hash_virtual_key};
 use keyveil::config::{Config, GcpSecretProviderConfig, InjectConfig};
 use keyveil::policy::{glob_match, path_glob_match, sanitize_and_normalize_path};
 use keyveil::proxy::scrub_secret_bytes;
+use keyveil::secrets::envelope::{
+    generate_master_key_b64, open_secret, parse_master_key, seal_secret, EnvMasterKeyEncryptor,
+};
 use keyveil::secrets::gcp::GcpSecretManagerProvider;
 use keyveil::secrets::SecretValue;
 
@@ -241,4 +244,102 @@ fn committed_json_schema_matches_code() {
         expected.trim(),
         "schema/keyveil.schema.json is out of sync; run `cargo run -- schema --out schema/keyveil.schema.json`"
     );
+}
+
+#[tokio::test]
+async fn envelope_encryption_blocks_stolen_db_tampering_and_row_swapping() {
+    let k1_b64 = generate_master_key_b64();
+    let k2_b64 = generate_master_key_b64();
+    let k1 = parse_master_key(&k1_b64).unwrap();
+    let k2 = parse_master_key(&k2_b64).unwrap();
+
+    let enc_v1 = EnvMasterKeyEncryptor::from_raw_key("env-v1".to_string(), k1.clone());
+
+    // Seal a secret for ("prod-stripe", version 1)
+    let sealed = seal_secret(&enc_v1, "prod-stripe", 1, "sk_live_top_secret_999")
+        .await
+        .unwrap();
+
+    // Ciphertext and wrapped DEK must NEVER contain plaintext
+    assert!(!sealed.ciphertext.windows(7).any(|w| w == b"sk_live"));
+    assert!(!sealed.wrapped_dek.windows(7).any(|w| w == b"sk_live"));
+
+    // 1. Valid open succeeds
+    let opened = open_secret(&enc_v1, "prod-stripe", 1, &sealed)
+        .await
+        .unwrap();
+    assert_eq!(opened.expose(), "sk_live_top_secret_999");
+
+    // 2. Wrong KEK (stolen DB without master key) fails decryption
+    let wrong_enc = EnvMasterKeyEncryptor::from_raw_key("env-v1".to_string(), k2.clone());
+    assert!(open_secret(&wrong_enc, "prod-stripe", 1, &sealed)
+        .await
+        .is_err());
+
+    // 3. Row-swapping attack: attacker copies row into ("dev-demo", 1) -> AAD mismatch blocks it!
+    assert!(open_secret(&enc_v1, "dev-demo", 1, &sealed).await.is_err());
+
+    // 4. Version-swapping attack: attacker changes version 1 -> 2 -> AAD mismatch blocks it!
+    assert!(open_secret(&enc_v1, "prod-stripe", 2, &sealed)
+        .await
+        .is_err());
+
+    // 5. Bit-flip tampering in ciphertext -> GCM auth tag rejects it!
+    let mut tampered = sealed.clone();
+    tampered.ciphertext[0] ^= 0x01;
+    assert!(open_secret(&enc_v1, "prod-stripe", 1, &tampered)
+        .await
+        .is_err());
+
+    // 6. Zero-downtime KEK rotation: new active key "env-v2" with previous "env-v1" opens old row!
+    let mut rotated = EnvMasterKeyEncryptor::from_raw_key("env-v2".to_string(), k2);
+    rotated.add_previous_key("env-v1".to_string(), k1);
+    let reopened = open_secret(&rotated, "prod-stripe", 1, &sealed)
+        .await
+        .unwrap();
+    assert_eq!(reopened.expose(), "sk_live_top_secret_999");
+}
+
+#[test]
+fn pg_secret_uri_requires_postgres_config() {
+    let (_, hash) = generate_virtual_key("kvk");
+    let missing_pg = format!(
+        r#"
+version: "1"
+services:
+  s:
+    upstream: "https://api.example.com"
+    secret: "pg://my-secret"
+    inject: {{ type: bearer }}
+callers:
+  - name: c
+    virtual_key_hash: "{hash}"
+    services: [{{ service: s }}]
+"#
+    );
+    assert!(Config::from_yaml_str(&missing_pg).is_err());
+
+    let valid_pg = format!(
+        r#"
+version: "1"
+secrets:
+  postgres:
+    url_env: "KEYVEIL_POSTGRES_URL"
+    ssl_mode: require
+    kek:
+      type: master_key_env
+      env: "KEYVEIL_MASTER_KEY"
+      kek_id: "env-v1"
+services:
+  s:
+    upstream: "https://api.example.com"
+    secret: "pg://my-secret"
+    inject: {{ type: bearer }}
+callers:
+  - name: c
+    virtual_key_hash: "{hash}"
+    services: [{{ service: s }}]
+"#
+    );
+    assert!(Config::from_yaml_str(&valid_pg).is_ok());
 }

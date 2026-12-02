@@ -61,6 +61,7 @@
           "metadata_endpoint": "http://metadata.google.internal",
           "token_endpoint": "https://oauth2.googleapis.com/token"
         },
+        "postgres": null,
         "refresh_cooldown_secs": 10,
         "retry_on_401": true
       },
@@ -279,6 +280,22 @@
             }
           },
           "additionalProperties": false
+        },
+        {
+          "description": "Opt-in PostgreSQL HA state store (uses `secrets.postgres`). Requires `--features postgres`.",
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "postgres"
+              ]
+            }
+          },
+          "additionalProperties": false
         }
       ]
     },
@@ -353,6 +370,71 @@
         }
       },
       "additionalProperties": false
+    },
+    "EnvelopeKekConfig": {
+      "description": "External Key Encryption Key (KEK) strategy for Postgres envelope encryption.",
+      "oneOf": [
+        {
+          "description": "256-bit master key loaded from an environment variable (32-byte base64/base64url or 64-char hex). Generate one with `keyveil master-keygen`. Never stored in Postgres.",
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "env": {
+              "description": "Environment variable name holding the active 256-bit KEK (default: `\"KEYVEIL_MASTER_KEY\"`).",
+              "default": "KEYVEIL_MASTER_KEY",
+              "type": "string"
+            },
+            "kek_id": {
+              "description": "Logical identifier stored alongside wrapped DEKs to support zero-downtime key rotation (default: `\"env-v1\"`).",
+              "default": "env-v1",
+              "type": "string"
+            },
+            "previous_envs": {
+              "description": "Optional previous `kek_id=ENV_VAR` mappings for decrypting older versions during KEK rotation.",
+              "default": {},
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "master_key_env"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Google Cloud KMS CryptoKey (REST v1 over rustls). The root key NEVER leaves Google HSM hardware.",
+          "type": "object",
+          "required": [
+            "key_resource",
+            "type"
+          ],
+          "properties": {
+            "api_endpoint": {
+              "description": "Override Cloud KMS API endpoint (defaults to `https://cloudkms.googleapis.com`).",
+              "default": "https://cloudkms.googleapis.com",
+              "type": "string"
+            },
+            "key_resource": {
+              "description": "Full CryptoKey resource name: `projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>`.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "gcp_kms"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
     },
     "GcpSecretProviderConfig": {
       "description": "Google Cloud Secret Manager provider configuration.",
@@ -599,6 +681,68 @@
       },
       "additionalProperties": false
     },
+    "PostgresSecretConfig": {
+      "description": "Opt-in PostgreSQL encrypted secret backend configuration (`pg://`).\n\nEvery secret version is encrypted with a fresh random 256-bit DEK using AES-256-GCM with context-bound AAD (`name` + `version`), and the DEK is wrapped by an external KEK (env master key or GCP Cloud KMS) that is NEVER stored in Postgres.",
+      "type": "object",
+      "properties": {
+        "kek": {
+          "description": "External Key Encryption Key (KEK) used to wrap per-secret DEKs. NEVER stored in Postgres.",
+          "default": {
+            "env": "KEYVEIL_MASTER_KEY",
+            "kek_id": "env-v1",
+            "previous_envs": {},
+            "type": "master_key_env"
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/EnvelopeKekConfig"
+            }
+          ]
+        },
+        "ssl_mode": {
+          "description": "TLS verification mode for PostgreSQL (`\"require\"` by default using pure-Rust rustls; `\"disable\"` for local dev only).",
+          "default": "require",
+          "allOf": [
+            {
+              "$ref": "#/definitions/PostgresSslMode"
+            }
+          ]
+        },
+        "url": {
+          "description": "Optional inline PostgreSQL URL (strictly for local dev/testing; prefer `url_env` in production).",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url_env": {
+          "description": "Environment variable holding the PostgreSQL connection string (default: `\"KEYVEIL_POSTGRES_URL\"`). Preferred over inline `url` so database credentials never live in YAML.",
+          "default": "KEYVEIL_POSTGRES_URL",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PostgresSslMode": {
+      "description": "TLS mode for the opt-in PostgreSQL connection.",
+      "oneOf": [
+        {
+          "description": "Mandatory TLS using pure-Rust rustls + webpki root CAs (default).",
+          "type": "string",
+          "enum": [
+            "require"
+          ]
+        },
+        {
+          "description": "Plaintext TCP (strictly for local loopback / Docker dev containers).",
+          "type": "string",
+          "enum": [
+            "disable"
+          ]
+        }
+      ]
+    },
     "RateLimitConfig": {
       "description": "Token-bucket rate limit configuration per caller.",
       "type": "object",
@@ -648,6 +792,18 @@
           "allOf": [
             {
               "$ref": "#/definitions/GcpSecretProviderConfig"
+            }
+          ]
+        },
+        "postgres": {
+          "description": "Opt-in PostgreSQL envelope-encrypted secret backend (`pg://`) and HA state store. Requires compiling Keyveil with `--features postgres`.",
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PostgresSecretConfig"
+            },
+            {
+              "type": "null"
             }
           ]
         },

@@ -13,6 +13,7 @@ use keyveil::error::KeyveilError;
 use keyveil::http_client::ensure_crypto_provider;
 use keyveil::metrics::Metrics;
 use keyveil::proxy::{serve_listener, AppState};
+use keyveil::secrets::envelope::generate_master_key_b64;
 use keyveil::secrets::SecretStore;
 
 #[derive(Parser)]
@@ -106,6 +107,9 @@ enum Commands {
         #[arg(short, long, env = "KEYVEIL_CONFIG")]
         config: Option<PathBuf>,
     },
+
+    /// Generate a cryptographically random 256-bit master KEK for Postgres envelope encryption (`KEYVEIL_MASTER_KEY`).
+    MasterKeygen,
 }
 
 #[tokio::main]
@@ -130,6 +134,12 @@ async fn main() -> ExitCode {
         Commands::Schema { out } => cmd_schema(out),
         Commands::Init { out, force } => cmd_init(out, force),
         Commands::Export { config } => cmd_export(config),
+        Commands::MasterKeygen => {
+            let key = generate_master_key_b64();
+            println!("# 256-bit AES-GCM Master Key (set as KEYVEIL_MASTER_KEY; NEVER store in Postgres or git):");
+            println!("export KEYVEIL_MASTER_KEY=\"{key}\"");
+            Ok(())
+        }
     };
 
     match result {

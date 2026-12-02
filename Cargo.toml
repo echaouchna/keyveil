@@ -14,6 +14,8 @@ categories = ["network-programming", "web-programming::http-server", "authentica
 default = []
 # Opt-in pure-Rust embedded ACID database store (`admin.store.type: db`)
 db = ["dep:redb"]
+# Opt-in pure-Rust PostgreSQL encrypted secret backend (`pg://`) & HA admin state store (zero OpenSSL)
+postgres = ["dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:webpki-roots"]
 
 [dependencies]
 # Async runtime
@@ -57,6 +59,11 @@ zeroize = { version = "1", features = ["derive"] }
 
 # Opt-in pure-Rust embedded database (only compiled when `--features db` is enabled)
 redb = { version = "2", optional = true }
+
+# Opt-in pure-Rust PostgreSQL client with rustls TLS (only compiled when `--features postgres` is enabled)
+tokio-postgres = { version = "0.7", optional = true, features = ["with-chrono-0_4", "with-serde_json-1"] }
+tokio-postgres-rustls = { version = "0.13", optional = true }
+webpki-roots = { version = "0.26", optional = true }
 
 # Utilities
 thiserror = "2"

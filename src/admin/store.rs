@@ -7,9 +7,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::admin::webauthn::PasskeyRecord;
-use crate::config::{AdminStoreConfig, CallerConfig, GcpSecretProviderConfig, ServiceConfig};
+use crate::config::{
+    AdminStoreConfig, CallerConfig, GcpSecretProviderConfig, PostgresSecretConfig, ServiceConfig,
+};
 use crate::error::KeyveilError;
 use crate::secrets::gcp::GcpSecretManagerProvider;
+use crate::secrets::postgres::{create_postgres_provider, PostgresSecretProvider};
 use crate::secrets::SecretProvider;
 
 /// Durable admin-managed state (services, callers, and registered Passkeys).
@@ -36,6 +39,7 @@ pub trait StateStore: Send + Sync {
 pub fn build_state_store(
     store_cfg: &AdminStoreConfig,
     gcp_cfg: &GcpSecretProviderConfig,
+    pg_cfg: Option<&PostgresSecretConfig>,
 ) -> Result<Arc<dyn StateStore>, KeyveilError> {
     match store_cfg {
         AdminStoreConfig::Memory => Ok(Arc::new(MemoryStateStore::default())),
@@ -45,6 +49,37 @@ pub fn build_state_store(
             provider: GcpSecretManagerProvider::new(gcp_cfg.clone()),
         })),
         AdminStoreConfig::Db { path } => build_db_store(path),
+        AdminStoreConfig::Postgres => {
+            let pg = pg_cfg.ok_or_else(|| {
+                KeyveilError::Config(
+                    "admin.store.type 'postgres' requires secrets.postgres to be configured"
+                        .to_string(),
+                )
+            })?;
+            Ok(Arc::new(PostgresStateStore {
+                provider: create_postgres_provider(pg.clone(), gcp_cfg.clone()),
+            }))
+        }
+    }
+}
+
+/// HA PostgreSQL Admin StateStore (`keyveil_admin_state` table, requires `--features postgres`).
+pub struct PostgresStateStore {
+    provider: Arc<PostgresSecretProvider>,
+}
+
+#[async_trait]
+impl StateStore for PostgresStateStore {
+    fn kind(&self) -> &'static str {
+        "postgres"
+    }
+
+    async fn load(&self) -> Result<Option<PersistedAdminState>, KeyveilError> {
+        self.provider.load_admin_state().await
+    }
+
+    async fn save(&self, state: &PersistedAdminState) -> Result<(), KeyveilError> {
+        self.provider.save_admin_state(state).await
     }
 }
 

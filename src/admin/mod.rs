@@ -25,6 +25,7 @@ use crate::config::{CallerConfig, Config, RateLimitConfig, ServiceBinding, Servi
 use crate::error::KeyveilError;
 use crate::proxy::{AppState, ProxyBody};
 use crate::secrets::gcp::GcpSecretManagerProvider;
+use crate::secrets::postgres::create_postgres_provider;
 
 /// Embedded self-contained Passkey Admin UI HTML (zero external runtime files).
 pub const ADMIN_HTML: &str = include_str!("../ui/admin.html");
@@ -55,7 +56,11 @@ impl AdminController {
         mut base_config: Config,
         listen_port: u16,
     ) -> Result<(Arc<Self>, Config, Option<String>), KeyveilError> {
-        let store = build_state_store(&base_config.admin.store, &base_config.secrets.gcp)?;
+        let store = build_state_store(
+            &base_config.admin.store,
+            &base_config.secrets.gcp,
+            base_config.secrets.postgres.as_ref(),
+        )?;
 
         let mut passkeys = Vec::new();
         if let Some(saved) = store.load().await? {
@@ -216,6 +221,16 @@ impl AdminController {
                     );
                 };
                 self.api_write_secret(app, sess, req).await
+            }
+            (Method::GET, "/_keyveil/admin/api/secrets/meta") => {
+                let Some(_sess) = self.require_session(req.headers(), false).await else {
+                    return admin_error(
+                        StatusCode::UNAUTHORIZED,
+                        "unauthorized",
+                        "Sign in with a Passkey",
+                    );
+                };
+                self.api_list_secrets_meta(app).await
             }
             _ => {
                 if let Some(svc_name) = path.strip_prefix("/_keyveil/admin/api/services/") {
@@ -580,6 +595,8 @@ impl AdminController {
             "oidc_audience": rt.config.oidc.audience,
             "store_type": self.store.kind(),
             "allow_secret_writes": self.allow_secret_writes,
+            "postgres_enabled": rt.config.secrets.postgres.is_some(),
+            "file_secrets_enabled": self.writable_secrets_dir.is_some(),
         });
         admin_json(StatusCode::OK, &payload)
     }
@@ -820,6 +837,28 @@ impl AdminController {
         )
     }
 
+    async fn api_list_secrets_meta(&self, app: &AppState) -> Response<ProxyBody> {
+        let rt = app.current().await;
+        let Some(ref pg_cfg) = rt.config.secrets.postgres else {
+            return admin_json(
+                StatusCode::OK,
+                &serde_json::json!({ "postgres_enabled": false, "secrets": [] }),
+            );
+        };
+        let pg = create_postgres_provider(pg_cfg.clone(), rt.config.secrets.gcp.clone());
+        match pg.list_secret_metadata().await {
+            Ok(list) => admin_json(
+                StatusCode::OK,
+                &serde_json::json!({ "postgres_enabled": true, "secrets": list }),
+            ),
+            Err(e) => admin_error(
+                StatusCode::BAD_GATEWAY,
+                "postgres_meta_failed",
+                &format!("Failed to list PostgreSQL secret metadata: {e}"),
+            ),
+        }
+    }
+
     /// Opt-in WRITE-ONLY secret creation/rotation (never reads or displays secret values back).
     async fn api_write_secret(
         &self,
@@ -963,10 +1002,51 @@ impl AdminController {
                     }),
                 )
             }
+            "postgres" => {
+                let Some(ref pg_cfg) = rt.config.secrets.postgres else {
+                    return admin_error(
+                        StatusCode::FORBIDDEN,
+                        "postgres_not_configured",
+                        "Configure secrets.postgres to write pg:// encrypted secrets",
+                    );
+                };
+                let name = payload.name.trim();
+                let pg = create_postgres_provider(pg_cfg.clone(), rt.config.secrets.gcp.clone());
+                match pg.put_secret(name, &payload.value, &sess.label).await {
+                    Ok(version) => {
+                        let uri = format!("pg://{name}");
+                        rt.secrets.force_invalidate(&uri).await;
+                        rt.secrets
+                            .force_invalidate(&format!("pg://{name}:latest"))
+                            .await;
+                        info!(
+                            admin = %sess.label,
+                            provider = "postgres",
+                            secret_name = %name,
+                            version,
+                            "admin wrote envelope-encrypted PostgreSQL secret version"
+                        );
+                        admin_json(
+                            StatusCode::OK,
+                            &serde_json::json!({
+                                "status": "written",
+                                "provider": "postgres",
+                                "uri": uri,
+                                "version": format!("v{version}"),
+                            }),
+                        )
+                    }
+                    Err(e) => admin_error(
+                        StatusCode::BAD_GATEWAY,
+                        "postgres_write_failed",
+                        &format!("Failed to write encrypted PostgreSQL secret: {e}"),
+                    ),
+                }
+            }
             _ => admin_error(
                 StatusCode::BAD_REQUEST,
                 "unsupported_provider",
-                "Supported write-only providers: 'gcp', 'file'",
+                "Supported write-only providers: 'postgres', 'gcp', 'file'",
             ),
         }
     }

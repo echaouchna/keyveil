@@ -81,6 +81,7 @@ pub fn build_public_info(config: &Config, metrics: MetricsSnapshot) -> PublicInf
                 .and_then(|u| u.split_once("://").map(|(s, _)| s))
                 .map(|s| match s {
                     "gcp" => "gcp_secret_manager",
+                    "pg" => "postgres_encrypted",
                     "env" => "env",
                     "file" => "file",
                     "static" => "static",
