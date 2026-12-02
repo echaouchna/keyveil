@@ -1319,6 +1319,7 @@
             default_service: document.getElementById("c-default-svc").value.trim() || null,
             generate_virtual_key: mode !== "sa" && document.getElementById("c-genkey").checked,
             gcp_service_account: mode !== "vk" ? (document.getElementById("c-sa").value.trim() || null) : null,
+            clear_gcp_service_account: mode === "vk",
             services,
             rate_limit: rpm > 0 ? { requests_per_minute: rpm, burst: burst > 0 ? burst : null } : null
           };

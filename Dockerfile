@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
 
 # --- Stage 1: Build a static pure-Rust binary (zero OpenSSL, zero glibc runtime) ---
-FROM rust:alpine AS builder
+ARG RUST_IMAGE=rust:1-alpine
+FROM ${RUST_IMAGE} AS builder
+ARG FEATURES=""
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 
@@ -12,12 +14,13 @@ RUN mkdir -p src/ui && \
     echo "" > src/lib.rs && \
     echo "" > src/ui/index.html && \
     echo "" > src/ui/admin.html && \
-    cargo build --release && \
+    if [ -n "$FEATURES" ]; then cargo build --release --features "$FEATURES"; else cargo build --release; fi && \
     rm -rf src
 
 # Build Keyveil
 COPY src ./src
-RUN touch src/main.rs src/lib.rs && cargo build --release
+RUN touch src/main.rs src/lib.rs && \
+    if [ -n "$FEATURES" ]; then cargo build --release --features "$FEATURES"; else cargo build --release; fi
 
 # --- Stage 2: Minimal scratch runtime (~10 MB, zero shell, zero OS CVEs) ---
 FROM scratch

@@ -14,15 +14,24 @@ pub struct ResolvedRoute<'a> {
     pub upstream_path: String,
 }
 
+/// Hard cap on incoming request path length to prevent memory/CPU DoS.
+pub const MAX_PATH_LEN: usize = 4096;
+
 /// Strictly validate and normalize an incoming HTTP path before routing or policy evaluation.
 ///
 /// Rejects:
+/// - paths longer than `MAX_PATH_LEN` (4096 bytes)
 /// - non-leading-slash paths
 /// - null bytes (`\0` / `%00`)
 /// - backslashes (`\` / `%5c`)
 /// - percent-encoded dot segments (`%2e` / `%252e`) or literal `.` / `..` segments
 /// - ASCII control characters
 pub fn sanitize_and_normalize_path(raw_path: &str) -> Result<String, ProxyError> {
+    if raw_path.len() > MAX_PATH_LEN {
+        return Err(ProxyError::BadRequest(
+            "path exceeds maximum allowed length".to_string(),
+        ));
+    }
     if !raw_path.starts_with('/') {
         return Err(ProxyError::BadRequest(
             "path must start with '/'".to_string(),
@@ -265,57 +274,87 @@ fn enforce_policy(binding: &ServiceBinding, method: &Method, path: &str) -> Resu
     Ok(())
 }
 
-/// Path-aware glob matcher:
+/// Path-aware glob matcher (iterative O(text.len()) memory, zero recursion):
 /// - `**` matches zero or more characters including `/`
 /// - `*` matches zero or more characters EXCEPT `/`
 /// - `?` matches any single character EXCEPT `/`
 pub fn path_glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let mut memo = vec![vec![None; t.len() + 1]; p.len() + 1];
-    glob_dp(&p, &t, 0, 0, true, &mut memo)
+    glob_iterative(pattern, text, true)
 }
 
 /// Simple glob matcher where `*` matches any sequence of characters (e.g. for emails).
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let mut memo = vec![vec![None; t.len() + 1]; p.len() + 1];
-    glob_dp(&p, &t, 0, 0, false, &mut memo)
+    glob_iterative(pattern, text, false)
 }
 
-fn glob_dp(
-    p: &[char],
-    t: &[char],
-    pi: usize,
-    ti: usize,
-    path_aware: bool,
-    memo: &mut [Vec<Option<bool>>],
-) -> bool {
-    if let Some(cached) = memo[pi][ti] {
-        return cached;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GlobTok {
+    DoubleStar,
+    Star,
+    AnyChar,
+    Lit(char),
+}
+
+fn glob_iterative(pattern: &str, text: &str, path_aware: bool) -> bool {
+    // Tokenize pattern and collapse consecutive `**`
+    let p_chars: Vec<char> = pattern.chars().collect();
+    let mut tokens: Vec<GlobTok> = Vec::with_capacity(p_chars.len());
+    let mut i = 0;
+    while i < p_chars.len() {
+        if path_aware && p_chars[i] == '*' && i + 1 < p_chars.len() && p_chars[i + 1] == '*' {
+            if tokens.last() != Some(&GlobTok::DoubleStar) {
+                tokens.push(GlobTok::DoubleStar);
+            }
+            i += 2;
+        } else if p_chars[i] == '*' {
+            if tokens.last() != Some(&GlobTok::Star) && tokens.last() != Some(&GlobTok::DoubleStar)
+            {
+                tokens.push(GlobTok::Star);
+            }
+            i += 1;
+        } else if p_chars[i] == '?' {
+            tokens.push(GlobTok::AnyChar);
+            i += 1;
+        } else {
+            tokens.push(GlobTok::Lit(p_chars[i]));
+            i += 1;
+        }
     }
 
-    let result = if pi == p.len() {
-        ti == t.len()
-    } else if path_aware && p[pi] == '*' && pi + 1 < p.len() && p[pi + 1] == '*' {
-        // `**` matches 0 or more of any char including `/`
-        glob_dp(p, t, pi + 2, ti, path_aware, memo)
-            || (ti < t.len() && glob_dp(p, t, pi, ti + 1, path_aware, memo))
-    } else if p[pi] == '*' {
-        // `*` matches 0 or more non-`/` chars in path_aware mode, or any char otherwise
-        glob_dp(p, t, pi + 1, ti, path_aware, memo)
-            || (ti < t.len()
-                && (!path_aware || t[ti] != '/')
-                && glob_dp(p, t, pi, ti + 1, path_aware, memo))
-    } else if p[pi] == '?' {
-        ti < t.len()
-            && (!path_aware || t[ti] != '/')
-            && glob_dp(p, t, pi + 1, ti + 1, path_aware, memo)
-    } else {
-        ti < t.len() && p[pi] == t[ti] && glob_dp(p, t, pi + 1, ti + 1, path_aware, memo)
-    };
+    let t: Vec<char> = text.chars().collect();
+    let n = t.len();
+    let mut prev = vec![false; n + 1];
+    let mut curr = vec![false; n + 1];
+    prev[0] = true;
 
-    memo[pi][ti] = Some(result);
-    result
+    for tok in tokens {
+        curr.fill(false);
+        match tok {
+            GlobTok::DoubleStar => {
+                curr[0] = prev[0];
+                for j in 1..=n {
+                    curr[j] = prev[j] || curr[j - 1];
+                }
+            }
+            GlobTok::Star => {
+                curr[0] = prev[0];
+                for j in 1..=n {
+                    curr[j] = prev[j] || (curr[j - 1] && (!path_aware || t[j - 1] != '/'));
+                }
+            }
+            GlobTok::AnyChar => {
+                for j in 1..=n {
+                    curr[j] = prev[j - 1] && (!path_aware || t[j - 1] != '/');
+                }
+            }
+            GlobTok::Lit(c) => {
+                for j in 1..=n {
+                    curr[j] = prev[j - 1] && t[j - 1] == c;
+                }
+            }
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+
+    prev[n]
 }

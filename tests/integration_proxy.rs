@@ -359,10 +359,14 @@ callers:
     let expected_basic = format!("Basic {}", STANDARD.encode("svc-user:top-pass"));
     assert_eq!(j2["headers"]["authorization"], expected_basic);
 
-    // Built-in /s/<service>/ routing + Query injection preserving caller query params
+    // Built-in /s/<service>/ routing + Query injection stripping smuggled param & spoofed Forwarded headers
     let r3 = Request::builder()
-        .uri(format!("http://{kv_addr}/s/queryapi/search?q=rust"))
+        .uri(format!(
+            "http://{kv_addr}/s/queryapi/search?api_key=attacker_evil&q=rust"
+        ))
         .header("authorization", format!("Bearer {key}"))
+        .header("x-forwarded-host", "evil.attacker.com")
+        .header("forwarded", "for=1.2.3.4;host=evil.com")
         .body(Full::new(Bytes::new()))
         .unwrap();
     let (s3, _, b3) = send_req(r3).await;
@@ -370,6 +374,8 @@ callers:
     let j3: Value = serde_json::from_slice(&b3).unwrap();
     assert_eq!(j3["path"], "/search");
     assert_eq!(j3["query"], "q=rust&api_key=qkey-777");
+    assert!(j3["headers"].get("x-forwarded-host").is_none());
+    assert!(j3["headers"].get("forwarded").is_none());
 
     // Explicit X-Keyveil-Service header routing
     let r4 = Request::builder()
@@ -933,4 +939,81 @@ callers:
     assert_eq!(s_sch, StatusCode::OK);
     let schema_json: Value = serde_json::from_slice(&b_sch).unwrap();
     assert_eq!(schema_json["title"], "Config");
+}
+
+#[tokio::test]
+async fn compressed_error_and_header_secret_scrubbing() {
+    let real_secret = "sk-live-super-sensitive-998877";
+    let (up_addr, _up_stop) = start_mock_server(move |req| async move {
+        if req.uri().path() == "/gzip-err" {
+            return Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header("content-encoding", "gzip")
+                .body(Full::new(Bytes::from_static(b"\x1f\x8bcompressed-payload")))
+                .unwrap();
+        }
+        Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header(
+                "www-authenticate",
+                format!("Bearer error=\"bad\", leaked={real_secret}"),
+            )
+            .body(Full::new(Bytes::from(format!(
+                "echoed secret: {real_secret}"
+            ))))
+            .unwrap()
+    })
+    .await;
+
+    let (key, hash) = generate_virtual_key("kvk");
+    let yaml = format!(
+        r#"
+version: "1"
+services:
+  api:
+    upstream: "http://{up_addr}"
+    secret: "static://{real_secret}"
+    inject: {{ type: bearer }}
+callers:
+  - name: bot
+    virtual_key_hash: "{hash}"
+    services:
+      - service: api
+"#
+    );
+    let (kv_addr, _stop) = start_keyveil(&yaml).await;
+
+    // F6: Compressed 500 error body replaced with sanitized JSON
+    let (s1, _, b1) = send_req(
+        Request::builder()
+            .uri(format!("http://{kv_addr}/gzip-err"))
+            .header("authorization", format!("Bearer {key}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::INTERNAL_SERVER_ERROR);
+    let body1 = String::from_utf8_lossy(&b1);
+    assert!(body1.contains("upstream_error"));
+    assert!(!body1.contains("compressed-payload"));
+
+    // F6: Error response header + body both scrubbed
+    let (s2, h2, b2) = send_req(
+        Request::builder()
+            .uri(format!("http://{kv_addr}/hdr-err"))
+            .header("authorization", format!("Bearer {key}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::BAD_REQUEST);
+    let body2 = String::from_utf8_lossy(&b2);
+    assert!(body2.contains("[REDACTED]"));
+    assert!(!body2.contains(real_secret));
+    let www = h2
+        .get("www-authenticate")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(www.contains("[REDACTED]"));
+    assert!(!www.contains(real_secret));
 }

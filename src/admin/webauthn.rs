@@ -19,6 +19,8 @@ use subtle::ConstantTimeEq;
 use crate::error::KeyveilError;
 
 const CHALLENGE_TTL: Duration = Duration::from_secs(300);
+/// Hard cap on simultaneous pending WebAuthn challenges (prevents unauthenticated memory DoS).
+pub const MAX_PENDING_CHALLENGES: usize = 256;
 
 /// Cryptographic algorithm of a stored WebAuthn Passkey.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -145,13 +147,18 @@ impl PasskeyEngine {
         self.session_ttl_secs
     }
 
-    /// Generate and store a single-use 32-byte WebAuthn challenge.
+    /// Generate and store a single-use 32-byte WebAuthn challenge (bounded to prevent memory DoS).
     pub fn create_challenge(
         &mut self,
         kind: ChallengeKind,
         label: Option<String>,
-    ) -> (String, String) {
+    ) -> Result<(String, String), KeyveilError> {
         self.prune_expired_challenges();
+        if self.challenges.len() >= MAX_PENDING_CHALLENGES {
+            return Err(KeyveilError::Auth(
+                "too many pending authentication challenges; try again shortly".to_string(),
+            ));
+        }
 
         let mut id_bytes = [0u8; 16];
         let mut ch_bytes = [0u8; 32];
@@ -170,7 +177,7 @@ impl PasskeyEngine {
                 expires_at: Instant::now() + CHALLENGE_TTL,
             },
         );
-        (challenge_id, challenge_b64)
+        Ok((challenge_id, challenge_b64))
     }
 
     /// Verify a WebAuthn Passkey registration response and produce a `PasskeyRecord`.

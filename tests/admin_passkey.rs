@@ -259,6 +259,46 @@ admin:
     assert_eq!(s_admin_page, StatusCode::OK);
     assert!(String::from_utf8_lossy(&b_admin_page).contains("Keyveil Admin"));
 
+    // 3b. F9: Unauthenticated /api/status hides operational internals
+    let (s_status_unauth, _, b_status_unauth) = send_req(
+        Request::builder()
+            .uri(format!("http://{kv_addr}/_keyveil/admin/api/status"))
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_status_unauth, StatusCode::OK);
+    let unauth_st: Value = serde_json::from_slice(&b_status_unauth).unwrap();
+    assert_eq!(unauth_st["authenticated"], false);
+    assert!(unauth_st.get("store_type").is_none());
+    assert!(unauth_st.get("allow_secret_writes").is_none());
+    assert!(unauth_st.get("passkey_count").is_none());
+
+    // 3c. F3: Missing Origin header on mutating endpoint rejected with 403
+    let (s_no_origin, _, _) = send_req(
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "http://{kv_addr}/_keyveil/admin/api/passkeys/login/start"
+            ))
+            .body(Full::new(Bytes::from("{}")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_no_origin, StatusCode::FORBIDDEN);
+
+    // 3d. F3: Logout without CSRF rejected with 401
+    let (s_logout_nocsrf, _, _) = send_req(
+        Request::builder()
+            .method("POST")
+            .uri(format!("http://{kv_addr}/_keyveil/admin/api/logout"))
+            .header("origin", &origin)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_logout_nocsrf, StatusCode::UNAUTHORIZED);
+
     // 4. Wrong bootstrap token rejected (403)
     let (s_bad_bs, _, _) = send_req(
         Request::builder()

@@ -343,3 +343,36 @@ callers:
     );
     assert!(Config::from_yaml_str(&valid_pg).is_ok());
 }
+
+#[test]
+fn glob_iterative_no_stack_overflow_and_max_path_cap() {
+    // F1: Oversized paths are rejected before glob evaluation
+    let huge_path = format!("/{}", "a".repeat(5000));
+    assert!(sanitize_and_normalize_path(&huge_path).is_err());
+
+    // F1: Iterative DP handles 10,000-char inputs with consecutive ** without stack overflow
+    let long_target = format!("/{}/end", "seg/".repeat(2500));
+    assert!(path_glob_match("/**/**/**/end", &long_target));
+    assert!(!path_glob_match("/**/**/**/other", &long_target));
+}
+
+#[test]
+fn webauthn_challenge_map_bounded_against_memory_dos() {
+    use keyveil::admin::webauthn::{ChallengeKind, PasskeyEngine, MAX_PENDING_CHALLENGES};
+
+    // F2: Pending challenge map is strictly capped
+    let mut engine = PasskeyEngine::new(
+        "localhost".into(),
+        "http://localhost:8080".into(),
+        false,
+        3600,
+    );
+    for _ in 0..MAX_PENDING_CHALLENGES {
+        assert!(engine
+            .create_challenge(ChallengeKind::Authentication, None)
+            .is_ok());
+    }
+    assert!(engine
+        .create_challenge(ChallengeKind::Authentication, None)
+        .is_err());
+}

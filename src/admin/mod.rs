@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
+use zeroize::Zeroize;
 
 use crate::admin::store::{build_state_store, PersistedAdminState, StateStore};
 use crate::admin::webauthn::{
@@ -43,6 +44,8 @@ struct AdminInner {
 /// Opt-in Passkey-secured Admin control plane.
 pub struct AdminController {
     inner: Mutex<AdminInner>,
+    /// Serializes config/passkey read-modify-write operations to prevent lost updates.
+    mutation_lock: Mutex<()>,
     store: Arc<dyn StateStore>,
     allow_secret_writes: bool,
     writable_secrets_dir: Option<PathBuf>,
@@ -113,6 +116,7 @@ impl AdminController {
                 bootstrap_token: bootstrap_token.clone(),
                 bootstrap_expires_at: Instant::now() + BOOTSTRAP_TTL,
             }),
+            mutation_lock: Mutex::new(()),
             store,
             allow_secret_writes,
             writable_secrets_dir,
@@ -142,15 +146,23 @@ impl AdminController {
             return admin_html_response(ADMIN_HTML);
         }
 
-        // Strict Origin check on all state-mutating Admin API endpoints
+        // Strict mandatory Origin check on ALL state-mutating Admin API endpoints
         if matches!(method, Method::POST | Method::PUT | Method::DELETE) {
             let expected_origin = self.inner.lock().await.engine.expected_origin().to_string();
-            if let Some(origin) = req.headers().get("origin").and_then(|v| v.to_str().ok()) {
-                if origin.trim_end_matches('/') != expected_origin {
+            match req.headers().get("origin").and_then(|v| v.to_str().ok()) {
+                Some(origin) if origin.trim_end_matches('/') == expected_origin => {}
+                Some(_) => {
                     return admin_error(
                         StatusCode::FORBIDDEN,
                         "origin_mismatch",
                         "Origin not allowed",
+                    );
+                }
+                None => {
+                    return admin_error(
+                        StatusCode::FORBIDDEN,
+                        "origin_required",
+                        "Origin header is required for mutating Admin API requests",
                     );
                 }
             }
@@ -171,7 +183,16 @@ impl AdminController {
             (Method::POST, "/_keyveil/admin/api/passkeys/login/finish") => {
                 self.api_login_finish(app, req).await
             }
-            (Method::POST, "/_keyveil/admin/api/logout") => self.api_logout().await,
+            (Method::POST, "/_keyveil/admin/api/logout") => {
+                let Some(_sess) = self.require_session(req.headers(), true).await else {
+                    return admin_error(
+                        StatusCode::UNAUTHORIZED,
+                        "unauthorized",
+                        "Valid Passkey session & CSRF required",
+                    );
+                };
+                self.api_logout().await
+            }
             (Method::GET, "/_keyveil/admin/api/state") => {
                 let Some(_sess) = self.require_session(req.headers(), false).await else {
                     return admin_error(
@@ -233,7 +254,7 @@ impl AdminController {
                 self.api_list_secrets_meta(app).await
             }
             _ => {
-                if let Some(svc_name) = path.strip_prefix("/_keyveil/admin/api/services/") {
+                if let Some(raw_svc) = path.strip_prefix("/_keyveil/admin/api/services/") {
                     let Some(sess) = self.require_session(req.headers(), true).await else {
                         return admin_error(
                             StatusCode::UNAUTHORIZED,
@@ -241,16 +262,23 @@ impl AdminController {
                             "Valid Passkey session & CSRF required",
                         );
                     };
+                    let Ok(svc_name) = decode_path_segment(raw_svc) else {
+                        return admin_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_service_name",
+                            "Invalid service name in path",
+                        );
+                    };
                     match method {
-                        Method::PUT => self.api_upsert_service(app, sess, svc_name, req).await,
-                        Method::DELETE => self.api_delete_service(app, sess, svc_name).await,
+                        Method::PUT => self.api_upsert_service(app, sess, &svc_name, req).await,
+                        Method::DELETE => self.api_delete_service(app, sess, &svc_name).await,
                         _ => admin_error(
                             StatusCode::METHOD_NOT_ALLOWED,
                             "method_not_allowed",
                             "Method not allowed",
                         ),
                     }
-                } else if let Some(caller_name) = path.strip_prefix("/_keyveil/admin/api/callers/")
+                } else if let Some(raw_caller) = path.strip_prefix("/_keyveil/admin/api/callers/")
                 {
                     let Some(sess) = self.require_session(req.headers(), true).await else {
                         return admin_error(
@@ -259,16 +287,23 @@ impl AdminController {
                             "Valid Passkey session & CSRF required",
                         );
                     };
+                    let Ok(caller_name) = decode_path_segment(raw_caller) else {
+                        return admin_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_caller_name",
+                            "Invalid caller name in path",
+                        );
+                    };
                     match method {
-                        Method::PUT => self.api_update_caller(app, sess, caller_name, req).await,
-                        Method::DELETE => self.api_delete_caller(app, sess, caller_name).await,
+                        Method::PUT => self.api_update_caller(app, sess, &caller_name, req).await,
+                        Method::DELETE => self.api_delete_caller(app, sess, &caller_name).await,
                         _ => admin_error(
                             StatusCode::METHOD_NOT_ALLOWED,
                             "method_not_allowed",
                             "Method not allowed",
                         ),
                     }
-                } else if let Some(pk_id) = path.strip_prefix("/_keyveil/admin/api/passkeys/") {
+                } else if let Some(raw_pk) = path.strip_prefix("/_keyveil/admin/api/passkeys/") {
                     let Some(sess) = self.require_session(req.headers(), true).await else {
                         return admin_error(
                             StatusCode::UNAUTHORIZED,
@@ -276,8 +311,15 @@ impl AdminController {
                             "Valid Passkey session & CSRF required",
                         );
                     };
+                    let Ok(pk_id) = decode_path_segment(raw_pk) else {
+                        return admin_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_passkey_id",
+                            "Invalid passkey ID in path",
+                        );
+                    };
                     if method == Method::DELETE {
-                        self.api_delete_passkey(app, sess, pk_id).await
+                        self.api_delete_passkey(app, sess, &pk_id).await
                     } else {
                         admin_error(
                             StatusCode::METHOD_NOT_ALLOWED,
@@ -314,19 +356,28 @@ impl AdminController {
     async fn api_status(&self, headers: &HeaderMap) -> Response<ProxyBody> {
         let session = self.require_session(headers, false).await;
         let guard = self.inner.lock().await;
-        let payload = serde_json::json!({
-            "initialized": !guard.passkeys.is_empty(),
-            "passkey_count": guard.passkeys.len(),
-            "authenticated": session.is_some(),
-            "admin_label": session.as_ref().map(|s| &s.label),
-            "csrf_token": session.as_ref().map(|s| &s.csrf_token),
-            "rp_id": guard.engine.rp_id(),
-            "rp_name": self.rp_name,
-            "origin": guard.engine.expected_origin(),
-            "store_type": self.store.kind(),
-            "allow_secret_writes": self.allow_secret_writes,
-            "file_secrets_enabled": self.writable_secrets_dir.is_some(),
-        });
+        // Minimize operational disclosure before Passkey authentication
+        let payload = if let Some(ref sess) = session {
+            serde_json::json!({
+                "initialized": !guard.passkeys.is_empty(),
+                "authenticated": true,
+                "admin_label": sess.label,
+                "csrf_token": sess.csrf_token,
+                "rp_id": guard.engine.rp_id(),
+                "rp_name": self.rp_name,
+                "passkey_count": guard.passkeys.len(),
+                "store_type": self.store.kind(),
+                "allow_secret_writes": self.allow_secret_writes,
+                "file_secrets_enabled": self.writable_secrets_dir.is_some(),
+            })
+        } else {
+            serde_json::json!({
+                "initialized": !guard.passkeys.is_empty(),
+                "authenticated": false,
+                "rp_id": guard.engine.rp_id(),
+                "rp_name": self.rp_name,
+            })
+        };
         admin_json(StatusCode::OK, &payload)
     }
 
@@ -356,9 +407,19 @@ impl AdminController {
             );
         }
 
-        let (challenge_id, challenge_b64) = guard
+        let (challenge_id, challenge_b64) = match guard
             .engine
-            .create_challenge(ChallengeKind::Registration, body.label.clone());
+            .create_challenge(ChallengeKind::Registration, body.label.clone())
+        {
+            Ok(pair) => pair,
+            Err(_) => {
+                return admin_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too_many_challenges",
+                    "Too many pending challenges; try again shortly",
+                );
+            }
+        };
         let exclude: Vec<&str> = guard
             .passkeys
             .iter()
@@ -397,9 +458,11 @@ impl AdminController {
             Err(r) => return r,
         };
 
+        let _mut_guard = self.mutation_lock.lock().await;
         let existing_session = self.require_session(&headers, true).await;
 
-        let (record, cookie_header, session) = {
+        // Verify registration and compute next passkeys list BEFORE mutating RAM
+        let (record, next_passkeys, cookie_header, session) = {
             let mut guard = self.inner.lock().await;
             if guard.passkeys.is_empty() {
                 if !verify_bootstrap(&guard, payload.bootstrap_token.as_deref()) {
@@ -441,9 +504,8 @@ impl AdminController {
                 );
             }
 
-            guard.passkeys.push(record.clone());
-            // Destroy one-time bootstrap token permanently after first Passkey is enrolled
-            guard.bootstrap_token = None;
+            let mut next_passkeys = guard.passkeys.clone();
+            next_passkeys.push(record.clone());
 
             let (cookie_val, session) = match guard.engine.issue_session(&record) {
                 Ok(pair) => pair,
@@ -460,16 +522,29 @@ impl AdminController {
                 guard.engine.is_https(),
                 guard.engine.session_ttl_secs(),
             );
-            (record, cookie, session)
+            (record, next_passkeys, cookie, session)
         };
 
-        if let Err(e) = self.persist_current(app).await {
-            warn!(error = %e, "failed to persist newly registered passkey");
+        // Persist durably FIRST; only commit in-memory & destroy bootstrap token if persistence succeeds!
+        let cfg = app.current().await.config.clone();
+        let persisted = PersistedAdminState {
+            services: cfg.services,
+            callers: cfg.callers,
+            passkeys: next_passkeys.clone(),
+        };
+        if let Err(e) = self.store.save(&persisted).await {
+            warn!(error = %e, "failed to persist newly registered passkey; rolling back");
             return admin_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "store_error",
                 "Failed to persist state",
             );
+        }
+
+        {
+            let mut guard = self.inner.lock().await;
+            guard.passkeys = next_passkeys;
+            guard.bootstrap_token = None;
         }
 
         info!(passkey_id = %record.id, label = %record.label, "admin passkey registered");
@@ -494,9 +569,19 @@ impl AdminController {
                 "No Passkeys registered yet; complete bootstrap setup first",
             );
         }
-        let (challenge_id, challenge_b64) = guard
+        let (challenge_id, challenge_b64) = match guard
             .engine
-            .create_challenge(ChallengeKind::Authentication, None);
+            .create_challenge(ChallengeKind::Authentication, None)
+        {
+            Ok(pair) => pair,
+            Err(_) => {
+                return admin_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too_many_challenges",
+                    "Too many pending challenges; try again shortly",
+                );
+            }
+        };
         let allow: Vec<&str> = guard
             .passkeys
             .iter()
@@ -602,8 +687,12 @@ impl AdminController {
     }
 
     async fn api_export_yaml(&self, app: &AppState) -> Response<ProxyBody> {
-        let rt = app.current().await;
-        match rt.config.to_yaml_string() {
+        // Redact any inline Postgres connection URL before exporting YAML
+        let mut cfg = app.current().await.config.clone();
+        if let Some(ref mut pg) = cfg.secrets.postgres {
+            pg.url = None;
+        }
+        match cfg.to_yaml_string() {
             Ok(yaml) => Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "application/yaml; charset=utf-8")
@@ -634,8 +723,9 @@ impl AdminController {
         sess: AdminSession,
         pk_id: &str,
     ) -> Response<ProxyBody> {
-        {
-            let mut guard = self.inner.lock().await;
+        let _mut_guard = self.mutation_lock.lock().await;
+        let next_passkeys = {
+            let guard = self.inner.lock().await;
             if guard.passkeys.len() <= 1 {
                 return admin_error(
                     StatusCode::BAD_REQUEST,
@@ -643,19 +733,31 @@ impl AdminController {
                     "Cannot delete the last remaining Passkey (add a backup Passkey first)",
                 );
             }
-            let before = guard.passkeys.len();
-            guard.passkeys.retain(|p| p.id != pk_id);
-            if guard.passkeys.len() == before {
+            let next: Vec<PasskeyRecord> = guard
+                .passkeys
+                .iter()
+                .filter(|p| p.id != pk_id)
+                .cloned()
+                .collect();
+            if next.len() == guard.passkeys.len() {
                 return admin_error(StatusCode::NOT_FOUND, "not_found", "Passkey not found");
             }
-        }
-        if let Err(e) = self.persist_current(app).await {
+            next
+        };
+        let cfg = app.current().await.config.clone();
+        let persisted = PersistedAdminState {
+            services: cfg.services,
+            callers: cfg.callers,
+            passkeys: next_passkeys.clone(),
+        };
+        if let Err(e) = self.store.save(&persisted).await {
             return admin_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "store_error",
                 &format!("Failed to persist state: {e}"),
             );
         }
+        self.inner.lock().await.passkeys = next_passkeys;
         info!(admin = %sess.label, deleted_passkey = %pk_id, "admin deleted passkey");
         admin_json(StatusCode::OK, &serde_json::json!({ "status": "deleted" }))
     }
@@ -672,6 +774,7 @@ impl AdminController {
             Err(r) => return r,
         };
 
+        let _mut_guard = self.mutation_lock.lock().await;
         let mut next_cfg = app.current().await.config.clone();
         next_cfg.services.insert(svc_name.to_string(), svc);
 
@@ -691,6 +794,7 @@ impl AdminController {
         sess: AdminSession,
         svc_name: &str,
     ) -> Response<ProxyBody> {
+        let _mut_guard = self.mutation_lock.lock().await;
         let mut next_cfg = app.current().await.config.clone();
         if next_cfg.services.remove(svc_name).is_none() {
             return admin_error(StatusCode::NOT_FOUND, "not_found", "Service not found");
@@ -716,6 +820,7 @@ impl AdminController {
             Err(r) => return r,
         };
 
+        let _mut_guard = self.mutation_lock.lock().await;
         let mut next_cfg = app.current().await.config.clone();
         if next_cfg.callers.iter().any(|c| c.name == payload.name) {
             return admin_error(
@@ -771,6 +876,7 @@ impl AdminController {
             Err(r) => return r,
         };
 
+        let _mut_guard = self.mutation_lock.lock().await;
         let mut next_cfg = app.current().await.config.clone();
         let Some(existing) = next_cfg.callers.iter_mut().find(|c| c.name == caller_name) else {
             return admin_error(StatusCode::NOT_FOUND, "not_found", "Caller not found");
@@ -791,7 +897,8 @@ impl AdminController {
             existing.enabled = enabled;
         }
         existing.expires_at = payload.expires_at;
-        if payload.gcp_service_account.is_some() {
+        // Allow explicitly clearing or updating gcp_service_account
+        if payload.gcp_service_account.is_some() || payload.clear_gcp_service_account {
             existing.gcp_service_account = payload.gcp_service_account;
         }
         existing.default_service = payload.default_service;
@@ -821,6 +928,7 @@ impl AdminController {
         sess: AdminSession,
         caller_name: &str,
     ) -> Response<ProxyBody> {
+        let _mut_guard = self.mutation_lock.lock().await;
         let mut next_cfg = app.current().await.config.clone();
         let before = next_cfg.callers.len();
         next_cfg.callers.retain(|c| c.name != caller_name);
@@ -1184,6 +1292,8 @@ struct AdminCallerMutation {
     #[serde(default)]
     gcp_service_account: Option<String>,
     #[serde(default)]
+    clear_gcp_service_account: bool,
+    #[serde(default)]
     default_service: Option<String>,
     #[serde(default)]
     services: Vec<ServiceBinding>,
@@ -1198,6 +1308,51 @@ struct WriteSecretRequest {
     #[serde(default)]
     project: Option<String>,
     value: String,
+}
+
+impl Drop for WriteSecretRequest {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
+}
+
+/// Percent-decode a single Admin API path segment and reject slashes, traversal, or control chars.
+fn decode_path_segment(raw: &str) -> Result<String, ()> {
+    if raw.is_empty() || raw.contains('/') {
+        return Err(());
+    }
+    let decoded = percent_decode_segment(raw)?;
+    if decoded.is_empty()
+        || decoded == "."
+        || decoded == ".."
+        || decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(());
+    }
+    Ok(decoded)
+}
+
+fn percent_decode_segment(raw: &str) -> Result<String, ()> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(());
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16).ok_or(())?;
+            let lo = (bytes[i + 2] as char).to_digit(16).ok_or(())?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
 }
 
 #[derive(Serialize)]

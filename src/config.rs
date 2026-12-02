@@ -106,6 +106,14 @@ pub struct ServerConfig {
     #[serde(default = "default_shutdown_timeout_secs")]
     pub shutdown_timeout_secs: u64,
 
+    /// HTTP/1 request header read timeout in seconds (Slowloris defense; default: 15).
+    #[serde(default = "default_header_read_timeout_secs")]
+    pub header_read_timeout_secs: u64,
+
+    /// Maximum concurrent incoming TCP connections accepted simultaneously (default: 1024).
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+
     /// Structured log format: `"json"` (default, ideal for Cloud Run / prod) or `"pretty"`.
     #[serde(default = "default_log_format")]
     pub log_format: LogFormat,
@@ -118,6 +126,8 @@ impl Default for ServerConfig {
             connect_timeout_secs: default_connect_timeout_secs(),
             request_timeout_secs: default_request_timeout_secs(),
             shutdown_timeout_secs: default_shutdown_timeout_secs(),
+            header_read_timeout_secs: default_header_read_timeout_secs(),
+            max_connections: default_max_connections(),
             log_format: default_log_format(),
         }
     }
@@ -141,6 +151,12 @@ fn default_request_timeout_secs() -> u64 {
 }
 fn default_shutdown_timeout_secs() -> u64 {
     15
+}
+fn default_header_read_timeout_secs() -> u64 {
+    15
+}
+fn default_max_connections() -> usize {
+    1024
 }
 fn default_log_format() -> LogFormat {
     LogFormat::Json
@@ -839,9 +855,13 @@ impl Config {
             )));
         }
 
-        if self.server.connect_timeout_secs == 0 || self.server.request_timeout_secs == 0 {
+        if self.server.connect_timeout_secs == 0
+            || self.server.request_timeout_secs == 0
+            || self.server.header_read_timeout_secs == 0
+            || self.server.max_connections == 0
+        {
             return Err(KeyveilError::Config(
-                "server timeouts must be greater than 0".to_string(),
+                "server timeouts and max_connections must be greater than 0".to_string(),
             ));
         }
 

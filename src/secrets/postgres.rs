@@ -194,6 +194,7 @@ mod imp {
         }
 
         /// Encrypt and insert a new immutable secret version into Postgres (write-only).
+        /// Uses a Postgres transaction with `pg_advisory_xact_lock` for multi-replica atomicity.
         pub async fn put_secret(
             &self,
             name: &str,
@@ -205,41 +206,70 @@ mod imp {
             let client = self.get_client().await?;
             let encryptor = self.get_encryptor().await?;
 
-            let max_row = client
-                .query_one(
-                    "SELECT COALESCE(MAX(version), 0) FROM keyveil_secrets WHERE name = $1",
-                    &[&clean],
-                )
-                .await
-                .map_err(|e| {
-                    KeyveilError::SecretProvider(format!("PostgreSQL version query failed: {e}"))
-                })?;
-            let next_ver: i32 = max_row.get::<_, i32>(0) + 1;
-
-            let sealed = seal_secret(encryptor.as_ref(), clean, next_ver, plaintext).await?;
-
+            // Transaction + advisory lock keyed on secret name prevents PK collisions across replicas
             client
-                .execute(
-                    "INSERT INTO keyveil_secrets \
-                     (name, version, ciphertext, nonce, wrapped_dek, dek_nonce, kek_id, created_by) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                    &[
-                        &clean,
-                        &next_ver,
-                        &sealed.ciphertext,
-                        &sealed.nonce,
-                        &sealed.wrapped_dek,
-                        &sealed.dek_nonce,
-                        &sealed.kek_id,
-                        &created_by,
-                    ],
-                )
+                .batch_execute("BEGIN")
                 .await
-                .map_err(|e| {
-                    KeyveilError::SecretProvider(format!("PostgreSQL secret insert failed: {e}"))
-                })?;
+                .map_err(|e| KeyveilError::SecretProvider(format!("PostgreSQL BEGIN failed: {e}")))?;
 
-            Ok(next_ver)
+            let res: Result<i32, KeyveilError> = async {
+                client
+                    .execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&clean])
+                    .await
+                    .map_err(|e| {
+                        KeyveilError::SecretProvider(format!("PostgreSQL advisory lock failed: {e}"))
+                    })?;
+
+                let max_row = client
+                    .query_one(
+                        "SELECT COALESCE(MAX(version), 0) FROM keyveil_secrets WHERE name = $1",
+                        &[&clean],
+                    )
+                    .await
+                    .map_err(|e| {
+                        KeyveilError::SecretProvider(format!("PostgreSQL version query failed: {e}"))
+                    })?;
+                let next_ver: i32 = max_row.get::<_, i32>(0) + 1;
+
+                let sealed = seal_secret(encryptor.as_ref(), clean, next_ver, plaintext).await?;
+
+                client
+                    .execute(
+                        "INSERT INTO keyveil_secrets \
+                         (name, version, ciphertext, nonce, wrapped_dek, dek_nonce, kek_id, created_by) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                        &[
+                            &clean,
+                            &next_ver,
+                            &sealed.ciphertext,
+                            &sealed.nonce,
+                            &sealed.wrapped_dek,
+                            &sealed.dek_nonce,
+                            &sealed.kek_id,
+                            &created_by,
+                        ],
+                    )
+                    .await
+                    .map_err(|e| {
+                        KeyveilError::SecretProvider(format!("PostgreSQL secret insert failed: {e}"))
+                    })?;
+
+                Ok(next_ver)
+            }
+            .await;
+
+            match res {
+                Ok(ver) => {
+                    client.batch_execute("COMMIT").await.map_err(|e| {
+                        KeyveilError::SecretProvider(format!("PostgreSQL COMMIT failed: {e}"))
+                    })?;
+                    Ok(ver)
+                }
+                Err(err) => {
+                    let _ = client.batch_execute("ROLLBACK").await;
+                    Err(err)
+                }
+            }
         }
 
         pub async fn list_secret_metadata(&self) -> Result<Vec<super::PgSecretMeta>, KeyveilError> {

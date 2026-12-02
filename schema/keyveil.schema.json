@@ -92,8 +92,10 @@
       "description": "HTTP listener, timeouts, limits, and shutdown behavior.",
       "default": {
         "connect_timeout_secs": 10,
+        "header_read_timeout_secs": 15,
         "listen": "0.0.0.0:8080",
         "log_format": "json",
+        "max_connections": 1024,
         "request_timeout_secs": 120,
         "shutdown_timeout_secs": 15
       },
@@ -882,6 +884,13 @@
           "format": "uint64",
           "minimum": 0.0
         },
+        "header_read_timeout_secs": {
+          "description": "HTTP/1 request header read timeout in seconds (Slowloris defense; default: 15).",
+          "default": 15,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "listen": {
           "description": "Bind address in `host:port` form. Overridden by `--listen` or `PORT` env var (Cloud Run).",
           "default": "0.0.0.0:8080",
@@ -895,6 +904,13 @@
               "$ref": "#/definitions/LogFormat"
             }
           ]
+        },
+        "max_connections": {
+          "description": "Maximum concurrent incoming TCP connections accepted simultaneously (default: 1024).",
+          "default": 1024,
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
         },
         "request_timeout_secs": {
           "description": "End-to-end upstream response header timeout, in seconds.",

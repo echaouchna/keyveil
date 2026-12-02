@@ -13,10 +13,10 @@ use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 use tracing::{error, info, warn};
 use url::Url;
 
@@ -148,8 +148,14 @@ pub async fn serve_listener<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    let initial_cfg = state.current().await.config.server.clone();
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
-    let server_builder = AutoServerBuilder::new(TokioExecutor::new());
+    let mut server_builder = AutoServerBuilder::new(TokioExecutor::new());
+    server_builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(initial_cfg.header_read_timeout_secs));
+    let conn_limit = Arc::new(Semaphore::new(initial_cfg.max_connections));
     let mut shutdown = Box::pin(shutdown);
 
     loop {
@@ -165,6 +171,11 @@ where
                         warn!(error = %e, "failed to accept TCP connection");
                         continue;
                     }
+                };
+                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    warn!(peer = %peer_addr, max_connections = initial_cfg.max_connections, "connection limit reached; dropping connection");
+                    drop(stream);
+                    continue;
                 };
                 let _ = stream.set_nodelay(true);
                 let io = TokioIo::new(stream);
@@ -183,6 +194,7 @@ where
                 let watched = graceful.watch(conn);
 
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(err) = watched.await {
                         warn!(peer = %peer_addr, error = %err, "connection error");
                     }
@@ -452,6 +464,34 @@ async fn proxy_request(
     let cleaned_headers = strip_response_hop_by_hop(&resp_parts.headers);
 
     if status.as_u16() >= 400 && rt.config.security.scrub_error_responses {
+        // Scrub echoed secrets from error response headers as well
+        let (scrubbed_headers, hdr_scrubbed) =
+            scrub_response_headers(&cleaned_headers, effective_secret.expose(), route.inject);
+        if hdr_scrubbed {
+            rt.metrics.record_scrubbed_response();
+            warn!(
+                caller = %auth_caller.name,
+                service = %route.service_name,
+                status = status.as_u16(),
+                "scrubbed echoed secret from upstream error response headers"
+            );
+        }
+
+        // Compressed (gzip/br/deflate) error bodies cannot be reliably scanned without full
+        // decompression -> return safe sanitized JSON to prevent compressed secret leakage.
+        if resp_parts.headers.contains_key(http::header::CONTENT_ENCODING) {
+            warn!(
+                caller = %auth_caller.name,
+                service = %route.service_name,
+                status = status.as_u16(),
+                "compressed upstream error body replaced with sanitized response for secret safety"
+            );
+            return Ok(json_response(
+                status,
+                r#"{"error":"upstream_error","message":"Upstream returned an error response"}"#,
+            ));
+        }
+
         let scrub_limit = rt.config.security.scrub_max_bytes;
         let collected = Limited::new(resp_body, scrub_limit).collect().await;
         match collected {
@@ -470,7 +510,7 @@ async fn proxy_request(
                 }
                 let mut builder = Response::builder().status(status);
                 if let Some(hdrs) = builder.headers_mut() {
-                    for (k, v) in cleaned_headers {
+                    for (k, v) in scrubbed_headers {
                         if let Some(name) = k {
                             if name != http::header::CONTENT_LENGTH
                                 && name != http::header::TRANSFER_ENCODING
@@ -604,21 +644,29 @@ fn build_upstream_url(
     };
     url.set_path(&combined_path);
 
-    // Combine incoming query params with optional injected query secret
-    let mut query_parts: Vec<String> = Vec::new();
-    if let Some(q) = incoming_query {
-        if !q.is_empty() {
-            query_parts.push(q.to_string());
+    // Combine incoming query params with optional injected query secret.
+    // Strip any caller-supplied param colliding with `InjectConfig::Query { param }` to prevent smuggling.
+    match inject {
+        InjectConfig::Query { param } => {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            if let Some(q) = incoming_query {
+                for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+                    if k != param.as_str() {
+                        ser.append_pair(&k, &v);
+                    }
+                }
+            }
+            ser.append_pair(param, secret.expose());
+            let final_q = ser.finish();
+            url.set_query(Some(&final_q));
         }
-    }
-    if let InjectConfig::Query { param } = inject {
-        let encoded = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair(param, secret.expose())
-            .finish();
-        query_parts.push(encoded);
-    }
-    if !query_parts.is_empty() {
-        url.set_query(Some(&query_parts.join("&")));
+        _ => {
+            if let Some(q) = incoming_query {
+                if !q.is_empty() {
+                    url.set_query(Some(q));
+                }
+            }
+        }
     }
 
     Ok(url)
@@ -716,9 +764,14 @@ fn copy_sanitized_request_headers(
         "trailers",
         "transfer-encoding",
         "upgrade",
-        // Authority & framing (recomputed for upstream)
+        // Authority, forwarding spoofing & framing (recomputed for upstream)
         "host",
         "content-length",
+        "forwarded",
+        "x-forwarded-host",
+        "x-forwarded-server",
+        "x-original-url",
+        "x-rewrite-url",
         // Caller virtual credentials & routing headers (NEVER leaked upstream)
         "authorization",
         "x-serverless-authorization",
@@ -789,6 +842,28 @@ fn strip_response_hop_by_hop(incoming: &HeaderMap) -> HeaderMap {
         }
     }
     out
+}
+
+/// Scrub echoed secret values from upstream error response headers (e.g. WWW-Authenticate).
+fn scrub_response_headers(
+    headers: &HeaderMap,
+    secret: &str,
+    inject: &InjectConfig,
+) -> (HeaderMap, bool) {
+    let mut out = HeaderMap::new();
+    let mut any_scrubbed = false;
+    for (name, val) in headers {
+        let (scrubbed, changed) = scrub_secret_bytes(val.as_bytes(), secret, inject);
+        if changed {
+            any_scrubbed = true;
+            if let Ok(clean_val) = HeaderValue::from_bytes(&scrubbed) {
+                out.append(name.clone(), clean_val);
+            }
+        } else {
+            out.append(name.clone(), val.clone());
+        }
+    }
+    (out, any_scrubbed)
 }
 
 /// Scrub raw, URL-encoded, and Basic-encoded forms of the real secret from an error body.
