@@ -10,6 +10,11 @@ readme = "README.md"
 keywords = ["proxy", "reverse-proxy", "secrets", "security", "gcp"]
 categories = ["network-programming", "web-programming::http-server", "authentication"]
 
+[features]
+default = []
+# Opt-in pure-Rust embedded ACID database store (`admin.store.type: db`)
+db = ["dep:redb"]
+
 [dependencies]
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "fs", "sync"] }
@@ -40,6 +45,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 
 # Cryptography & secret hygiene
+ring = "0.17"
+ciborium = "0.2"
 sha2 = "0.10"
 subtle = "2"
 base64 = "0.22"
@@ -47,6 +54,9 @@ hex = "0.4"
 rand = "0.8"
 jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
 zeroize = { version = "1", features = ["derive"] }
+
+# Opt-in pure-Rust embedded database (only compiled when `--features db` is enabled)
+redb = { version = "2", optional = true }
 
 # Utilities
 thiserror = "2"

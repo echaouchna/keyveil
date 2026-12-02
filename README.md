@@ -44,39 +44,38 @@ Allowlisted Upstream (OpenAI · MS Graph · Salesforce · SAP · GitLab · Inter
 
 ## 60-Second Quickstart
 
-### 1. Build (or use Docker)
+### Option A — Zero-Config with Passkey Admin UI (30 seconds)
+
+Every config field is optional, and the Home Page UI, Admin UI, and persistence are all **strictly opt-in**:
 
 ```bash
+# Start with zero config file, opt-in UI + Passkey Admin + atomic local file store (no DB!)
+keyveil serve --ui --admin --admin-file ./keyveil-state.json
+```
+
+Keyveil prints a one-time Passkey setup link to stdout. Open it, tap **Touch ID / Face ID / YubiKey**, add your first backend & virtual key in the browser, and export `keyveil.yaml` anytime.
+
+### Option B — GitOps / Declarative YAML (Zero UI, Zero DB)
+
+```bash
+# 1. Build compact release binary (~4.5 MB, pure Rust)
 cargo build --release
-# Binary: ./target/release/keyveil
-```
 
-### 2. Scaffold a starter config + virtual key
+# 2. Scaffold starter config + virtual key (only SHA-256 hash written to YAML)
+./target/release/keyveil init -o keyveil.yaml
 
-```bash
-keyveil init -o keyveil.yaml
-```
-
-`keyveil init` writes `keyveil.yaml` containing **only the SHA-256 hash** of your new virtual key and prints the plaintext key once for your caller.
-
-### 3. Validate & run
-
-```bash
+# 3. Validate config & secret provider connectivity
 DEMO_UPSTREAM_TOKEN="real-secret-never-shown-to-caller" \
-  keyveil check -c keyveil.yaml --test-secrets
+  ./target/release/keyveil check -c keyveil.yaml --test-secrets
 
+# 4. Run
 DEMO_UPSTREAM_TOKEN="real-secret-never-shown-to-caller" \
-  keyveil serve -c keyveil.yaml
+  ./target/release/keyveil serve -c keyveil.yaml
 ```
-
-### 4. Call through Keyveil & open the Home Page
 
 ```bash
 # Pure Magic routing: caller only sends the virtual key (no URL prefix needed!)
 curl -H "Authorization: Bearer kvk_..." http://localhost:8080/headers
-
-# Open the built-in Home Page & live telemetry console in your browser:
-open http://localhost:8080/
 ```
 
 ---
@@ -90,18 +89,19 @@ open http://localhost:8080/
 | **Secret Providers** | `gcp://` (pure-Rust GCP Secret Manager REST v1: Cloud Run Metadata Server, SA JSON key, gcloud ADC) · `env://` · `file://` · `static://` (dev) |
 | **Injection Modes** | `bearer` · `header` (with prefix) · `basic` · `query` · `oauth2_client_credentials` (`body` or `basic` client auth, cached access token) |
 | **Security** | `zeroize` RAM wiping · Anti-SSRF allowlist · Path traversal & double-encoding rejection · No auto-redirect following · Error-body secret scrubbing · Method + allow/deny path globs · Request size caps · Per-caller rate limits |
-| **Operations** | Embedded Home Page UI (`/_keyveil`) · Draft-07 JSON Schema (`/_keyveil/schema.json`) · Prometheus metrics (`/_keyveil/metrics`) · `/_keyveil/healthz` & `/_keyveil/readyz` · Structured JSON audit logs · `SIGHUP` hot reload · Graceful `SIGTERM` drain |
+| **Operations** | Opt-in Home Page UI (`/_keyveil`) · Opt-in Passkey Admin UI (`/_keyveil/admin`, pure-Rust WebAuthn ES256/RS256) · Opt-in write-only secret rotation · Opt-in persistence (`memory`, `file`, `gcp_secret_manager`, or `--features db` embedded `redb`) · Draft-07 JSON Schema · Prometheus metrics · `SIGHUP` reload · Graceful `SIGTERM` drain |
 
 ---
 
 ## CLI Reference
 
 ```bash
-keyveil init   [-o keyveil.yaml] [--force]          # Scaffold config + fresh virtual key
-keyveil keygen [--prefix kvk] [--name alice] [--json] # Generate virtual key + SHA-256 hash
-keyveil check  [-c keyveil.yaml] [--test-secrets]   # Validate config & test secret access
-keyveil schema [--out schema/keyveil.schema.json]   # Export JSON Schema for IDEs & CI
-keyveil serve  [-c keyveil.yaml] [--listen 0.0.0.0:8080] # Run server (respects PORT env)
+keyveil init   [-o keyveil.yaml] [--force]                    # Scaffold config + fresh virtual key
+keyveil keygen [--prefix kvk] [--name alice] [--json]         # Generate virtual key + SHA-256 hash
+keyveil check  [-c keyveil.yaml] [--test-secrets]             # Validate config & test secret access
+keyveil schema [--out schema/keyveil.schema.json]             # Export JSON Schema for IDEs & CI
+keyveil export [-c keyveil.yaml]                              # Print clean schema-annotated YAML
+keyveil serve  [-c keyveil.yaml] [--ui] [--admin] [--admin-file state.json] [--allow-secret-writes]
 ```
 
 ---

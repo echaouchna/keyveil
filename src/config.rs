@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::error::KeyveilError;
 
-/// Top-level Keyveil configuration.
+/// Top-level Keyveil configuration. Every field is optional and defaults to secure, minimal settings.
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -25,9 +25,13 @@ pub struct Config {
     #[serde(default)]
     pub security: SecurityConfig,
 
-    /// Embedded Home Page & diagnostic endpoints (`/_keyveil/*`).
+    /// Embedded Home Page & diagnostic endpoints (`/_keyveil/*`). Opt-in (`enabled: false` by default).
     #[serde(default)]
     pub ui: UiConfig,
+
+    /// Passkey-protected Admin UI & control plane (`/_keyveil/admin`). Opt-in (`enabled: false` by default).
+    #[serde(default)]
+    pub admin: AdminConfig,
 
     /// OIDC verification settings for GCP Service Account identity tokens.
     #[serde(default)]
@@ -46,6 +50,22 @@ pub struct Config {
     pub callers: Vec<CallerConfig>,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            version: default_version(),
+            server: ServerConfig::default(),
+            security: SecurityConfig::default(),
+            ui: UiConfig::default(),
+            admin: AdminConfig::default(),
+            oidc: OidcConfig::default(),
+            secrets: SecretsConfig::default(),
+            services: BTreeMap::new(),
+            callers: Vec::new(),
+        }
+    }
+}
+
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
@@ -53,6 +73,7 @@ impl fmt::Debug for Config {
             .field("server", &self.server)
             .field("security", &self.security)
             .field("ui", &self.ui)
+            .field("admin", &self.admin)
             .field("oidc", &self.oidc)
             .field("secrets", &self.secrets)
             .field("services_count", &self.services.len())
@@ -185,37 +206,134 @@ fn default_service_header() -> String {
     "x-keyveil-service".to_string()
 }
 
-/// Embedded Home Page and diagnostic endpoint settings.
+/// Embedded Home Page and diagnostic endpoint settings. Strictly opt-in by default.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UiConfig {
-    /// Serve the embedded Home Page at `/_keyveil` and unauthenticated `GET /` (default: true).
-    #[serde(default = "default_true")]
+    /// Serve the embedded Home Page at `/_keyveil` and unauthenticated `GET /` (default: false, opt-in).
+    #[serde(default)]
     pub enabled: bool,
 
-    /// Expose non-sensitive topology metadata (service names, upstream hosts, auth counts) at `/_keyveil/info` (default: true).
+    /// Expose non-sensitive topology metadata (service names, upstream hosts, auth counts) at `/_keyveil/info` (default: false, opt-in).
     /// Secret values, secret URIs, virtual key hashes, and caller emails are NEVER exposed.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub expose_topology: bool,
 
     /// Expose Prometheus metrics at `/_keyveil/metrics` (default: true).
     #[serde(default = "default_true")]
     pub expose_metrics: bool,
 
-    /// Expose JSON Schema at `/_keyveil/schema.json` (default: true).
-    #[serde(default = "default_true")]
+    /// Expose JSON Schema at `/_keyveil/schema.json` (default: false, opt-in).
+    #[serde(default)]
     pub expose_schema: bool,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
-            expose_topology: true,
+            enabled: false,
+            expose_topology: false,
             expose_metrics: true,
-            expose_schema: true,
+            expose_schema: false,
         }
     }
+}
+
+/// Passkey-protected Admin UI & control plane configuration. Strictly opt-in by default.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AdminConfig {
+    /// Enable the Passkey-protected Admin UI & API at `/_keyveil/admin` (default: false, opt-in).
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// WebAuthn Relying Party ID (domain without scheme/port, e.g. `"localhost"` or `"keyveil.example.com"`).
+    #[serde(default = "default_rp_id")]
+    pub rp_id: String,
+
+    /// WebAuthn Relying Party display name shown in browser Passkey prompts.
+    #[serde(default = "default_rp_name")]
+    pub rp_name: String,
+
+    /// Expected browser origin for WebAuthn & CSRF checks (e.g. `"https://keyveil.example.com"` or `"http://localhost:8080"`).
+    /// When omitted, defaults to `"http://localhost:<port>"` for `localhost` or `"https://<rp_id>"`.
+    #[serde(default)]
+    pub origin: Option<String>,
+
+    /// Admin session cookie lifetime in seconds (default: 3600 = 1 hour).
+    #[serde(default = "default_admin_session_ttl_secs")]
+    pub session_ttl_secs: u64,
+
+    /// Require biometric / PIN user verification (`UV` flag) on Passkey assertions (default: true).
+    #[serde(default = "default_true")]
+    pub require_user_verification: bool,
+
+    /// Opt-in: allow authenticated admins to create or rotate real secrets in secret backends (write-only; secrets can NEVER be read back).
+    /// Default: false (keeps Keyveil strictly read-only toward secret providers).
+    #[serde(default)]
+    pub allow_secret_writes: bool,
+
+    /// Directory allowed for writing `file://` secrets when `allow_secret_writes: true` (optional).
+    #[serde(default)]
+    pub writable_secrets_dir: Option<String>,
+
+    /// Persistence backend for Admin UI state (services, callers, registered passkeys).
+    /// Defaults to `memory` (zero database, zero disk writes).
+    #[serde(default)]
+    pub store: AdminStoreConfig,
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rp_id: default_rp_id(),
+            rp_name: default_rp_name(),
+            origin: None,
+            session_ttl_secs: default_admin_session_ttl_secs(),
+            require_user_verification: true,
+            allow_secret_writes: false,
+            writable_secrets_dir: None,
+            store: AdminStoreConfig::Memory,
+        }
+    }
+}
+
+fn default_rp_id() -> String {
+    "localhost".to_string()
+}
+fn default_rp_name() -> String {
+    "Keyveil Admin".to_string()
+}
+fn default_admin_session_ttl_secs() -> u64 {
+    3600
+}
+
+/// Opt-in state persistence backend for the Admin UI.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AdminStoreConfig {
+    /// Ephemeral in-memory state (default — zero database, zero disk writes).
+    #[default]
+    Memory,
+
+    /// Atomic JSON state file on local disk / Docker volume / Kubernetes PVC (`0600` permissions, zero DB).
+    File {
+        /// File path where Keyveil persists managed services, callers, and passkeys.
+        path: String,
+    },
+
+    /// Versioned GCP Secret Manager secret (serverless Cloud Run persistence with zero database).
+    GcpSecretManager {
+        /// Secret name (uses `secrets.gcp.default_project`) or full `projects/<p>/secrets/<name>`.
+        secret: String,
+    },
+
+    /// Opt-in pure-Rust embedded ACID database (`redb`). Requires building Keyveil with `--features db`.
+    Db {
+        /// Path to the embedded database file (e.g. `/var/lib/keyveil/keyveil.db`).
+        path: String,
+    },
 }
 
 /// OIDC / JWT verification settings for GCP Service Account authentication.
@@ -589,6 +707,14 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Serialize this configuration back to clean YAML with a JSON Schema directive header.
+    pub fn to_yaml_string(&self) -> Result<String, KeyveilError> {
+        let body = serde_yaml_ng::to_string(self)?;
+        Ok(format!(
+            "# yaml-language-server: $schema=./schema/keyveil.schema.json\n{body}"
+        ))
+    }
+
     /// Generate the JSON Schema for `Config` (guaranteed to match the Rust types).
     pub fn json_schema_string() -> Result<String, KeyveilError> {
         let schema = schemars::schema_for!(Config);
@@ -816,10 +942,44 @@ impl Config {
             })?;
         }
 
-        if uses_gcp_secrets {
+        if uses_gcp_secrets || matches!(self.admin.store, AdminStoreConfig::GcpSecretManager { .. })
+        {
             Url::parse(&self.secrets.gcp.api_endpoint).map_err(|e| {
                 KeyveilError::Config(format!("invalid secrets.gcp.api_endpoint: {e}"))
             })?;
+        }
+
+        if self.admin.enabled {
+            if self.admin.rp_id.trim().is_empty()
+                || self.admin.rp_id.contains("://")
+                || self.admin.rp_id.contains('/')
+            {
+                return Err(KeyveilError::Config(format!(
+                    "admin.rp_id '{}' must be a bare hostname (e.g. 'localhost' or 'keyveil.example.com')",
+                    self.admin.rp_id
+                )));
+            }
+            if self.admin.session_ttl_secs == 0 {
+                return Err(KeyveilError::Config(
+                    "admin.session_ttl_secs must be greater than 0".to_string(),
+                ));
+            }
+            if let Some(ref origin) = self.admin.origin {
+                let parsed = Url::parse(origin).map_err(|e| {
+                    KeyveilError::Config(format!("invalid admin.origin '{origin}': {e}"))
+                })?;
+                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                    return Err(KeyveilError::Config(
+                        "admin.origin must be an http:// or https:// origin".to_string(),
+                    ));
+                }
+            }
+            if let AdminStoreConfig::GcpSecretManager { ref secret } = self.admin.store {
+                validate_secret_uri(
+                    &format!("gcp://{secret}"),
+                    self.secrets.gcp.default_project.as_deref(),
+                )?;
+            }
         }
 
         Ok(())

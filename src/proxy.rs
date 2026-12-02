@@ -20,6 +20,7 @@ use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 use url::Url;
 
+use crate::admin::AdminController;
 use crate::auth::{AuthMethod, Authenticator};
 use crate::config::{Config, InjectConfig};
 use crate::error::{KeyveilError, ProxyError};
@@ -96,20 +97,33 @@ impl RuntimeState {
 pub struct AppState {
     runtime: Arc<RwLock<Arc<RuntimeState>>>,
     metrics: Arc<Metrics>,
+    admin: Option<Arc<AdminController>>,
 }
 
 impl AppState {
     pub fn new(config: Config) -> Result<Self, KeyveilError> {
+        Self::with_admin(config, None)
+    }
+
+    pub fn with_admin(
+        config: Config,
+        admin: Option<Arc<AdminController>>,
+    ) -> Result<Self, KeyveilError> {
         let metrics = Arc::new(Metrics::new());
         let rt = Arc::new(RuntimeState::from_config(config, Arc::clone(&metrics))?);
         Ok(Self {
             runtime: Arc::new(RwLock::new(rt)),
             metrics,
+            admin,
         })
     }
 
     pub async fn current(&self) -> Arc<RuntimeState> {
         self.runtime.read().await.clone()
+    }
+
+    pub fn admin(&self) -> Option<&Arc<AdminController>> {
+        self.admin.as_ref()
     }
 
     /// Atomically validate and swap a new configuration without dropping in-flight traffic.
@@ -200,7 +214,15 @@ async fn handle_request(
     let method = req.method().clone();
     let raw_path = req.uri().path().to_string();
 
-    // 1. Built-in control plane endpoints under `/_keyveil`
+    // 1. Opt-in Passkey Admin UI & API under `/_keyveil/admin*`
+    if raw_path == "/_keyveil/admin" || raw_path.starts_with("/_keyveil/admin/") {
+        if let Some(admin) = app.admin() {
+            return admin.handle(&app, req).await;
+        }
+        return json_response(StatusCode::NOT_FOUND, r#"{"error":"not_found"}"#);
+    }
+
+    // 2. Built-in control plane endpoints under `/_keyveil`
     if raw_path == "/_keyveil" || raw_path.starts_with("/_keyveil/") {
         return handle_internal_route(&rt, &method, &raw_path);
     }

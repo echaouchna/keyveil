@@ -47,6 +47,137 @@ impl GcpSecretManagerProvider {
         }
     }
 
+    /// Resolve a `gcp://` reference (without version) into `(project, secret_id)`.
+    pub fn resolve_project_and_secret(
+        &self,
+        reference: &str,
+    ) -> Result<(String, String), KeyveilError> {
+        let trimmed = reference.trim_matches('/');
+        if trimmed.is_empty()
+            || trimmed.contains("..")
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+        {
+            return Err(KeyveilError::SecretProvider(format!(
+                "invalid GCP secret reference '{reference}'"
+            )));
+        }
+        if trimmed.starts_with("projects/") {
+            let parts: Vec<&str> = trimmed.split('/').collect();
+            match parts.as_slice() {
+                ["projects", project, "secrets", secret]
+                | ["projects", project, "secrets", secret, "versions", _] => {
+                    validate_gcp_segment(project, "project")?;
+                    validate_gcp_segment(secret, "secret")?;
+                    Ok(((*project).to_string(), (*secret).to_string()))
+                }
+                _ => Err(KeyveilError::SecretProvider(format!(
+                    "malformed GCP secret resource path '{reference}'"
+                ))),
+            }
+        } else {
+            let project = self.config.default_project.as_deref().ok_or_else(|| {
+                KeyveilError::SecretProvider(format!(
+                    "shorthand GCP secret '{reference}' requires secrets.gcp.default_project"
+                ))
+            })?;
+            let secret = trimmed.split(':').next().unwrap_or(trimmed);
+            validate_gcp_segment(project, "project")?;
+            validate_gcp_segment(secret, "secret")?;
+            Ok((project.to_string(), secret.to_string()))
+        }
+    }
+
+    /// Create the secret in GCP Secret Manager if it does not exist yet, then add a new secret version.
+    /// Returns the created version resource name (never logs or returns the plaintext).
+    pub async fn put_secret_version(
+        &self,
+        reference: &str,
+        plaintext: &[u8],
+    ) -> Result<String, KeyveilError> {
+        let (project, secret_id) = self.resolve_project_and_secret(reference)?;
+        let token = self.access_token().await?;
+        let base = self.config.api_endpoint.trim_end_matches('/');
+
+        // 1. Ensure secret container exists (409 Conflict = already exists -> OK)
+        let create_url = format!("{base}/v1/projects/{project}/secrets?secretId={secret_id}");
+        let create_body = serde_json::json!({
+            "replication": { "automatic": {} }
+        })
+        .to_string();
+        let create_req = Request::builder()
+            .method("POST")
+            .uri(&create_url)
+            .header("authorization", format!("Bearer {}", token.as_str()))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(create_body)))
+            .map_err(|e| {
+                KeyveilError::SecretProvider(format!("create secret request build error: {e}"))
+            })?;
+
+        let create_resp =
+            tokio::time::timeout(Duration::from_secs(15), self.client.request(create_req))
+                .await
+                .map_err(|_| {
+                    KeyveilError::SecretProvider("GCP Secret Manager create timed out".to_string())
+                })?
+                .map_err(|e| {
+                    KeyveilError::SecretProvider(format!("GCP Secret Manager create failed: {e}"))
+                })?;
+
+        let c_status = create_resp.status();
+        if !c_status.is_success() && c_status != http::StatusCode::CONFLICT {
+            return Err(KeyveilError::SecretProvider(format!(
+                "GCP Secret Manager create returned HTTP {c_status} for '{project}/{secret_id}'"
+            )));
+        }
+
+        // 2. Add new version with base64-encoded payload
+        let add_url = format!("{base}/v1/projects/{project}/secrets/{secret_id}:addVersion");
+        let add_body = serde_json::json!({
+            "payload": { "data": STANDARD.encode(plaintext) }
+        })
+        .to_string();
+        let add_req = Request::builder()
+            .method("POST")
+            .uri(&add_url)
+            .header("authorization", format!("Bearer {}", token.as_str()))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(add_body)))
+            .map_err(|e| {
+                KeyveilError::SecretProvider(format!("addVersion request build error: {e}"))
+            })?;
+
+        let add_resp = tokio::time::timeout(Duration::from_secs(15), self.client.request(add_req))
+            .await
+            .map_err(|_| {
+                KeyveilError::SecretProvider("GCP Secret Manager addVersion timed out".to_string())
+            })?
+            .map_err(|e| {
+                KeyveilError::SecretProvider(format!("GCP Secret Manager addVersion failed: {e}"))
+            })?;
+
+        let a_status = add_resp.status();
+        let body = add_resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| KeyveilError::SecretProvider(format!("addVersion body read error: {e}")))?
+            .to_bytes();
+
+        if !a_status.is_success() {
+            return Err(KeyveilError::SecretProvider(format!(
+                "GCP Secret Manager addVersion returned HTTP {a_status} for '{project}/{secret_id}'"
+            )));
+        }
+
+        let name = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(String::from))
+            .unwrap_or_else(|| format!("projects/{project}/secrets/{secret_id}/versions/latest"));
+        Ok(name)
+    }
+
     /// Resolve a `gcp://` reference into a canonical Secret Manager resource path:
     /// `projects/{project}/secrets/{secret}/versions/{version}`.
     pub fn resolve_resource_path(&self, reference: &str) -> Result<String, KeyveilError> {

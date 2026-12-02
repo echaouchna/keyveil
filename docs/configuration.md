@@ -1,6 +1,8 @@
 # Configuration Reference
 
-Keyveil is configured with a single YAML (or JSON) file, validated strictly on startup and on `SIGHUP` hot reload. Unknown fields are rejected (`deny_unknown_fields`) so typos never silently weaken security.
+Keyveil is configured with an optional YAML (or JSON) file (even `{}` or zero config file is valid!), validated strictly on startup and on `SIGHUP` hot reload. Unknown fields are rejected (`deny_unknown_fields`) so typos never silently weaken security.
+
+> **Opt-in by default:** Both the Home Page (`ui.enabled: false`), the Passkey Admin UI (`admin.enabled: false`), write-only secret writes (`admin.allow_secret_writes: false`), and durable persistence (`admin.store.type: memory`) are disabled unless you explicitly enable them.
 
 ## IDE Autocomplete (JSON Schema)
 
@@ -127,3 +129,26 @@ callers:
 - `**` matches **across path segments** (zero or more characters including `/`).
 - `?` matches a single non-`/` character.
 - `deny_paths` is always evaluated **before** `allow_paths`.
+
+---
+
+## Opt-In Passkey Admin UI & Persistence (`admin`)
+
+```yaml
+admin:
+  enabled: true
+  rp_id: "keyveil.example.com"          # or "localhost" for local dev
+  origin: "https://keyveil.example.com" # or "http://localhost:8080"
+  session_ttl_secs: 3600
+  require_user_verification: true
+  allow_secret_writes: false            # set true to opt in to write-only secret rotation
+  store:
+    # Choose ONE:
+    # type: memory                                         # default: ephemeral, zero disk/DB
+    # type: file                                           # atomic 0600 JSON file (zero DB)
+    # path: "/var/lib/keyveil/state.json"
+    type: gcp_secret_manager                               # serverless Cloud Run persistence (zero DB)
+    secret: "keyveil-admin-state"
+    # type: db                                             # opt-in pure-Rust embedded DB (requires `--features db`)
+    # path: "/var/lib/keyveil/keyveil.db"
+```

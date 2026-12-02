@@ -19,4 +19,10 @@ All notable changes to Keyveil are documented in this file.
   - Zeroized RAM cache (`zeroize`) with single-flight coalescing and cooldown-guarded refresh + retry on upstream `401`.
 - **Injection strategies:** `bearer`, `header` (with optional prefix), `basic`, `query`, and `oauth2_client_credentials` (Microsoft Graph, SharePoint, Salesforce, SAP OData, Okta).
 - **Defense in depth:** anti-SSRF allowlisting, no auto-redirect following, error-body secret scrubbing (raw, URL-encoded, Basic-encoded), per-caller token-bucket rate limits, request body size limits, structured JSON audit logs, `SIGHUP` atomic config reload, graceful shutdown.
-- **Developer experience:** CLI (`serve`, `keygen`, `check`, `schema`, `init`), generated Draft-07 JSON Schema, embedded light/dark Home Page & live telemetry console (`/_keyveil`), Prometheus metrics (`/_keyveil/metrics`), `FROM scratch` Dockerfile, Cloud Run and Kubernetes manifests.
+- **Opt-in Passkey Admin UI & Zero-Config Setup:**
+  - Every config field is optional (`keyveil serve` runs with no config file); UI, Admin UI, persistence, and secret writes are strictly opt-in (`false` / `memory` by default).
+  - Pure-Rust W3C WebAuthn Level 2 Passkey engine (ES256 P-256 & RS256 over `ring` + `ciborium`, zero OpenSSL), one-time bootstrap enrollment link, `signCount` clone protection, HMAC-SHA256 `HttpOnly; SameSite=Strict` sessions, and CSRF + `Origin` enforcement.
+  - Full live Admin CRUD for backends, callers, one-time virtual key generation/rotation, backup Passkey management, and `keyveil.yaml` export.
+  - Opt-in pluggable persistence (`memory`, atomic `0600` `file`, serverless `gcp_secret_manager`, and `--features db` pure-Rust embedded `redb`).
+  - Opt-in strictly **write-only** secret creation/rotation (`gcp` Secret Manager & restricted `file://` directory) with automatic cache eviction.
+- **Developer experience:** CLI (`serve`, `keygen`, `check`, `schema`, `init`, `export`), generated Draft-07 JSON Schema, embedded light/dark Home Page (`/_keyveil`) and Passkey Admin UI (`/_keyveil/admin`), Prometheus metrics (`/_keyveil/metrics`), `FROM scratch` Dockerfile, Cloud Run and Kubernetes manifests.

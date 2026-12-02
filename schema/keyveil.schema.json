@@ -1,9 +1,30 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Config",
-  "description": "Top-level Keyveil configuration.",
+  "description": "Top-level Keyveil configuration. Every field is optional and defaults to secure, minimal settings.",
   "type": "object",
   "properties": {
+    "admin": {
+      "description": "Passkey-protected Admin UI & control plane (`/_keyveil/admin`). Opt-in (`enabled: false` by default).",
+      "default": {
+        "allow_secret_writes": false,
+        "enabled": false,
+        "origin": null,
+        "require_user_verification": true,
+        "rp_id": "localhost",
+        "rp_name": "Keyveil Admin",
+        "session_ttl_secs": 3600,
+        "store": {
+          "type": "memory"
+        },
+        "writable_secrets_dir": null
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/AdminConfig"
+        }
+      ]
+    },
     "callers": {
       "description": "Authorized callers (virtual keys and/or GCP service accounts) and their bindings.",
       "default": [],
@@ -90,12 +111,12 @@
       }
     },
     "ui": {
-      "description": "Embedded Home Page & diagnostic endpoints (`/_keyveil/*`).",
+      "description": "Embedded Home Page & diagnostic endpoints (`/_keyveil/*`). Opt-in (`enabled: false` by default).",
       "default": {
-        "enabled": true,
+        "enabled": false,
         "expose_metrics": true,
-        "expose_schema": true,
-        "expose_topology": true
+        "expose_schema": false,
+        "expose_topology": false
       },
       "allOf": [
         {
@@ -111,6 +132,156 @@
   },
   "additionalProperties": false,
   "definitions": {
+    "AdminConfig": {
+      "description": "Passkey-protected Admin UI & control plane configuration. Strictly opt-in by default.",
+      "type": "object",
+      "properties": {
+        "allow_secret_writes": {
+          "description": "Opt-in: allow authenticated admins to create or rotate real secrets in secret backends (write-only; secrets can NEVER be read back). Default: false (keeps Keyveil strictly read-only toward secret providers).",
+          "default": false,
+          "type": "boolean"
+        },
+        "enabled": {
+          "description": "Enable the Passkey-protected Admin UI & API at `/_keyveil/admin` (default: false, opt-in).",
+          "default": false,
+          "type": "boolean"
+        },
+        "origin": {
+          "description": "Expected browser origin for WebAuthn & CSRF checks (e.g. `\"https://keyveil.example.com\"` or `\"http://localhost:8080\"`). When omitted, defaults to `\"http://localhost:<port>\"` for `localhost` or `\"https://<rp_id>\"`.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "require_user_verification": {
+          "description": "Require biometric / PIN user verification (`UV` flag) on Passkey assertions (default: true).",
+          "default": true,
+          "type": "boolean"
+        },
+        "rp_id": {
+          "description": "WebAuthn Relying Party ID (domain without scheme/port, e.g. `\"localhost\"` or `\"keyveil.example.com\"`).",
+          "default": "localhost",
+          "type": "string"
+        },
+        "rp_name": {
+          "description": "WebAuthn Relying Party display name shown in browser Passkey prompts.",
+          "default": "Keyveil Admin",
+          "type": "string"
+        },
+        "session_ttl_secs": {
+          "description": "Admin session cookie lifetime in seconds (default: 3600 = 1 hour).",
+          "default": 3600,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "store": {
+          "description": "Persistence backend for Admin UI state (services, callers, registered passkeys). Defaults to `memory` (zero database, zero disk writes).",
+          "default": {
+            "type": "memory"
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/AdminStoreConfig"
+            }
+          ]
+        },
+        "writable_secrets_dir": {
+          "description": "Directory allowed for writing `file://` secrets when `allow_secret_writes: true` (optional).",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "AdminStoreConfig": {
+      "description": "Opt-in state persistence backend for the Admin UI.",
+      "oneOf": [
+        {
+          "description": "Ephemeral in-memory state (default — zero database, zero disk writes).",
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "memory"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Atomic JSON state file on local disk / Docker volume / Kubernetes PVC (`0600` permissions, zero DB).",
+          "type": "object",
+          "required": [
+            "path",
+            "type"
+          ],
+          "properties": {
+            "path": {
+              "description": "File path where Keyveil persists managed services, callers, and passkeys.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "file"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Versioned GCP Secret Manager secret (serverless Cloud Run persistence with zero database).",
+          "type": "object",
+          "required": [
+            "secret",
+            "type"
+          ],
+          "properties": {
+            "secret": {
+              "description": "Secret name (uses `secrets.gcp.default_project`) or full `projects/<p>/secrets/<name>`.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "gcp_secret_manager"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Opt-in pure-Rust embedded ACID database (`redb`). Requires building Keyveil with `--features db`.",
+          "type": "object",
+          "required": [
+            "path",
+            "type"
+          ],
+          "properties": {
+            "path": {
+              "description": "Path to the embedded database file (e.g. `/var/lib/keyveil/keyveil.db`).",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "db"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
     "CallerConfig": {
       "description": "Authorized caller identity and its service permissions.",
       "type": "object",
@@ -733,12 +904,12 @@
       "additionalProperties": false
     },
     "UiConfig": {
-      "description": "Embedded Home Page and diagnostic endpoint settings.",
+      "description": "Embedded Home Page and diagnostic endpoint settings. Strictly opt-in by default.",
       "type": "object",
       "properties": {
         "enabled": {
-          "description": "Serve the embedded Home Page at `/_keyveil` and unauthenticated `GET /` (default: true).",
-          "default": true,
+          "description": "Serve the embedded Home Page at `/_keyveil` and unauthenticated `GET /` (default: false, opt-in).",
+          "default": false,
           "type": "boolean"
         },
         "expose_metrics": {
@@ -747,13 +918,13 @@
           "type": "boolean"
         },
         "expose_schema": {
-          "description": "Expose JSON Schema at `/_keyveil/schema.json` (default: true).",
-          "default": true,
+          "description": "Expose JSON Schema at `/_keyveil/schema.json` (default: false, opt-in).",
+          "default": false,
           "type": "boolean"
         },
         "expose_topology": {
-          "description": "Expose non-sensitive topology metadata (service names, upstream hosts, auth counts) at `/_keyveil/info` (default: true). Secret values, secret URIs, virtual key hashes, and caller emails are NEVER exposed.",
-          "default": true,
+          "description": "Expose non-sensitive topology metadata (service names, upstream hosts, auth counts) at `/_keyveil/info` (default: false, opt-in). Secret values, secret URIs, virtual key hashes, and caller emails are NEVER exposed.",
+          "default": false,
           "type": "boolean"
         }
       },

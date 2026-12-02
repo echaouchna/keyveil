@@ -835,6 +835,11 @@ async fn home_page_and_control_endpoints_never_expose_secrets() {
     let yaml = format!(
         r#"
 version: "1"
+ui:
+  enabled: true
+  expose_topology: true
+  expose_metrics: true
+  expose_schema: true
 services:
   secret-svc:
     description: "Demo service"

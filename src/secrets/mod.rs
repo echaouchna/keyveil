@@ -179,6 +179,12 @@ impl SecretStore {
         false
     }
 
+    /// Force-evict a single cached secret (e.g. immediately after an admin rotates it).
+    pub async fn force_invalidate(&self, uri: &str) {
+        let mut guard = self.cache.write().await;
+        guard.remove(uri);
+    }
+
     /// Force-evict all cached secrets (e.g. during config reload).
     pub async fn clear_cache(&self) {
         let mut guard = self.cache.write().await;

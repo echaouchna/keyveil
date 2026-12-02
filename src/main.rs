@@ -6,8 +6,9 @@ use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+use keyveil::admin::AdminController;
 use keyveil::auth::generate_virtual_key;
-use keyveil::config::{Config, LogFormat};
+use keyveil::config::{AdminStoreConfig, Config, LogFormat};
 use keyveil::error::KeyveilError;
 use keyveil::http_client::ensure_crypto_provider;
 use keyveil::metrics::Metrics;
@@ -28,15 +29,31 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Start the Keyveil reverse proxy server.
+    /// Start the Keyveil reverse proxy server (works even with no config file!).
     Serve {
-        /// Path to the YAML/JSON configuration file.
-        #[arg(short, long, env = "KEYVEIL_CONFIG", default_value = "keyveil.yaml")]
-        config: PathBuf,
+        /// Path to the YAML/JSON configuration file (optional — when omitted and not found, runs with minimal defaults).
+        #[arg(short, long, env = "KEYVEIL_CONFIG")]
+        config: Option<PathBuf>,
 
         /// Override the listen address (e.g. `0.0.0.0:8080`). Also respects Cloud Run's `PORT` env var.
         #[arg(short, long, env = "KEYVEIL_LISTEN")]
         listen: Option<String>,
+
+        /// Opt in to serving the embedded Home Page & telemetry endpoints (`/_keyveil`).
+        #[arg(long, env = "KEYVEIL_UI")]
+        ui: bool,
+
+        /// Opt in to enabling the Passkey-protected Admin UI (`/_keyveil/admin`).
+        #[arg(long, env = "KEYVEIL_ADMIN")]
+        admin: bool,
+
+        /// Persist Admin UI state to a local atomic JSON file (zero database).
+        #[arg(long, env = "KEYVEIL_ADMIN_FILE")]
+        admin_file: Option<String>,
+
+        /// Opt in to write-only secret creation/rotation from the Admin UI.
+        #[arg(long, env = "KEYVEIL_ALLOW_SECRET_WRITES")]
+        allow_secret_writes: bool,
     },
 
     /// Generate a cryptographically random virtual key and its YAML config snippet.
@@ -82,6 +99,13 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
+
+    /// Export a validated configuration as clean, schema-annotated YAML.
+    Export {
+        /// Input configuration file (optional).
+        #[arg(short, long, env = "KEYVEIL_CONFIG")]
+        config: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -90,7 +114,14 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
 
     let result = match cli.command {
-        Commands::Serve { config, listen } => cmd_serve(config, listen).await,
+        Commands::Serve {
+            config,
+            listen,
+            ui,
+            admin,
+            admin_file,
+            allow_secret_writes,
+        } => cmd_serve(config, listen, ui, admin, admin_file, allow_secret_writes).await,
         Commands::Keygen { prefix, name, json } => cmd_keygen(prefix, name, json),
         Commands::Check {
             config,
@@ -98,6 +129,7 @@ async fn main() -> ExitCode {
         } => cmd_check(config, test_secrets).await,
         Commands::Schema { out } => cmd_schema(out),
         Commands::Init { out, force } => cmd_init(out, force),
+        Commands::Export { config } => cmd_export(config),
     };
 
     match result {
@@ -110,10 +142,41 @@ async fn main() -> ExitCode {
 }
 
 async fn cmd_serve(
-    config_path: PathBuf,
+    config_path: Option<PathBuf>,
     listen_override: Option<String>,
+    enable_ui: bool,
+    enable_admin: bool,
+    admin_file: Option<String>,
+    allow_secret_writes: bool,
 ) -> Result<(), KeyveilError> {
-    let config = Config::from_file(&config_path)?;
+    let (mut config, loaded_path) = match config_path {
+        Some(path) => (Config::from_file(&path)?, Some(path)),
+        None => {
+            let default_path = PathBuf::from("keyveil.yaml");
+            if default_path.is_file() {
+                (Config::from_file(&default_path)?, Some(default_path))
+            } else {
+                (Config::default(), None)
+            }
+        }
+    };
+
+    if enable_ui {
+        config.ui.enabled = true;
+        config.ui.expose_topology = true;
+        config.ui.expose_schema = true;
+    }
+    if enable_admin {
+        config.admin.enabled = true;
+    }
+    if let Some(path) = admin_file {
+        config.admin.store = AdminStoreConfig::File { path };
+    }
+    if allow_secret_writes {
+        config.admin.allow_secret_writes = true;
+    }
+    config.validate()?;
+
     init_logging(config.server.log_format);
 
     // Resolve listen address: --listen / KEYVEIL_LISTEN > Cloud Run PORT env > config.server.listen
@@ -129,31 +192,61 @@ async fn cmd_serve(
         config.server.listen.clone()
     };
 
-    let services_count = config.services.len();
-    let callers_count = config.callers.len();
-    let ui_enabled = config.ui.enabled;
-    let state = AppState::new(config)?;
-
     let listener = TcpListener::bind(&listen_addr)
         .await
         .map_err(|e| KeyveilError::Server(format!("failed to bind to '{listen_addr}': {e}")))?;
     let local_addr = listener.local_addr()?;
 
+    let (admin_ctrl, final_config, bootstrap_token) = if config.admin.enabled {
+        let (ctrl, merged, tok) = AdminController::init(config, local_addr.port()).await?;
+        (Some(ctrl), merged, tok)
+    } else {
+        (None, config, None)
+    };
+
+    let services_count = final_config.services.len();
+    let callers_count = final_config.callers.len();
+    let ui_enabled = final_config.ui.enabled;
+    let admin_enabled = final_config.admin.enabled;
+    let admin_store = admin_ctrl
+        .as_ref()
+        .map(|a| a.store_kind())
+        .unwrap_or("disabled");
+    let rp_id = final_config.admin.rp_id.clone();
+    let origin = final_config.admin.origin.clone();
+
+    let state = AppState::with_admin(final_config, admin_ctrl)?;
+
     info!(
         version = env!("CARGO_PKG_VERSION"),
         listen = %local_addr,
-        config = %config_path.display(),
+        config = %loaded_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "<defaults>".to_string()),
         services = services_count,
         callers = callers_count,
         ui_enabled,
+        admin_enabled,
+        admin_store,
         "Keyveil started"
     );
 
-    // Spawn SIGHUP hot-reload watcher on Unix
+    if let Some(token) = bootstrap_token {
+        let base = origin.unwrap_or_else(|| {
+            if rp_id == "localhost" {
+                format!("http://localhost:{}", local_addr.port())
+            } else {
+                format!("https://{rp_id}")
+            }
+        });
+        eprintln!("\n================================================================");
+        eprintln!("  Keyveil Passkey Admin UI — One-Time Setup (expires in 15m)");
+        eprintln!("  Open: {base}/_keyveil/admin#bootstrap={token}");
+        eprintln!("================================================================\n");
+    }
+
+    // Spawn SIGHUP hot-reload watcher on Unix when backed by a config file
     #[cfg(unix)]
-    {
+    if let Some(reload_path) = loaded_path {
         let reload_state = state.clone();
-        let reload_path = config_path.clone();
         tokio::spawn(async move {
             use tokio::signal::unix::{signal, SignalKind};
             if let Ok(mut sighup) = signal(SignalKind::hangup()) {
@@ -175,6 +268,15 @@ async fn cmd_serve(
     }
 
     serve_listener(listener, state, shutdown_signal()).await
+}
+
+fn cmd_export(config_path: Option<PathBuf>) -> Result<(), KeyveilError> {
+    let cfg = match config_path {
+        Some(p) => Config::from_file(&p)?,
+        None => Config::default(),
+    };
+    print!("{}", cfg.to_yaml_string()?);
+    Ok(())
 }
 
 fn cmd_keygen(prefix: String, name: String, json: bool) -> Result<(), KeyveilError> {
