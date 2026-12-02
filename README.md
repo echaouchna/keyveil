@@ -79,10 +79,10 @@ flowchart LR
     classDef oauth fill:#9333ea,stroke:#d8b4fe,stroke-width:2px,color:#ffffff,font-weight:bold
     classDef upstream fill:#059669,stroke:#34d399,stroke-width:2px,color:#ffffff,font-weight:bold
 
-    style Callers fill:rgba(245,158,11,0.12),stroke:#f59e0b,stroke-width:2px
-    style Keyveil fill:rgba(56,189,248,0.12),stroke:#38bdf8,stroke-width:2px
-    style Secrets fill:rgba(167,139,250,0.12),stroke:#a78bfa,stroke-width:2px
-    style Upstreams fill:rgba(16,185,129,0.12),stroke:#10b981,stroke-width:2px
+    style Callers fill:#f59e0b,fill-opacity:0.12,stroke:#f59e0b,stroke-width:2px
+    style Keyveil fill:#38bdf8,fill-opacity:0.12,stroke:#38bdf8,stroke-width:2px
+    style Secrets fill:#a78bfa,fill-opacity:0.12,stroke:#a78bfa,stroke-width:2px
+    style Upstreams fill:#10b981,fill-opacity:0.12,stroke:#10b981,stroke-width:2px
 ```
 
 ### Pure Magic Routing & Per-Caller Secret Isolation
