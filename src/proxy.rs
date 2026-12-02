@@ -1,0 +1,883 @@
+use std::collections::HashSet;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use bytes::Bytes;
+use http::header::{HeaderName, HeaderValue};
+use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use tokio::net::TcpListener;
+use tokio::sync::RwLock;
+use tracing::{error, info, warn};
+use url::Url;
+
+use crate::auth::{AuthMethod, Authenticator};
+use crate::config::{Config, InjectConfig};
+use crate::error::{KeyveilError, ProxyError};
+use crate::http_client::{build_http_client, ensure_crypto_provider, HttpClient};
+use crate::metrics::Metrics;
+use crate::policy::{resolve_route, sanitize_and_normalize_path};
+use crate::ratelimit::RateLimiter;
+use crate::secrets::oauth2::OAuth2TokenCache;
+use crate::secrets::{SecretStore, SecretValue};
+use crate::ui::{build_public_info, HOME_HTML};
+
+pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
+
+/// Immutable snapshot of active runtime state, atomically swappable on config reload.
+pub struct RuntimeState {
+    pub config: Config,
+    pub authenticator: Authenticator,
+    pub secrets: SecretStore,
+    pub oauth2: OAuth2TokenCache,
+    pub rate_limiter: RateLimiter,
+    pub http_client: HttpClient<Full<Bytes>>,
+    pub metrics: Arc<Metrics>,
+    pub schema_json: String,
+}
+
+impl RuntimeState {
+    pub fn from_config(config: Config, metrics: Arc<Metrics>) -> Result<Self, KeyveilError> {
+        ensure_crypto_provider();
+        config.validate()?;
+
+        // Warn clearly if static:// dev secrets are used
+        let static_count = config
+            .all_secret_uris()
+            .iter()
+            .filter(|u| u.starts_with("static://"))
+            .count();
+        if static_count > 0 {
+            warn!(
+                static_secrets = static_count,
+                "static:// secrets detected; use gcp://, env://, or file:// in production"
+            );
+        }
+
+        let authenticator = Authenticator::new(
+            config.callers.clone(),
+            config.oidc.clone(),
+            config.security.virtual_key_headers.clone(),
+        );
+        let secrets = SecretStore::from_config(&config.secrets, Arc::clone(&metrics));
+        let oauth2 = OAuth2TokenCache::new(
+            Duration::from_secs(config.server.connect_timeout_secs),
+            Duration::from_secs(config.secrets.refresh_cooldown_secs),
+        );
+        let rate_limiter = RateLimiter::from_callers(&config.callers);
+        let http_client =
+            build_http_client(Duration::from_secs(config.server.connect_timeout_secs));
+        let schema_json = Config::json_schema_string()?;
+
+        Ok(Self {
+            config,
+            authenticator,
+            secrets,
+            oauth2,
+            rate_limiter,
+            http_client,
+            metrics,
+            schema_json,
+        })
+    }
+}
+
+/// Shared application state passed to every incoming connection.
+#[derive(Clone)]
+pub struct AppState {
+    runtime: Arc<RwLock<Arc<RuntimeState>>>,
+    metrics: Arc<Metrics>,
+}
+
+impl AppState {
+    pub fn new(config: Config) -> Result<Self, KeyveilError> {
+        let metrics = Arc::new(Metrics::new());
+        let rt = Arc::new(RuntimeState::from_config(config, Arc::clone(&metrics))?);
+        Ok(Self {
+            runtime: Arc::new(RwLock::new(rt)),
+            metrics,
+        })
+    }
+
+    pub async fn current(&self) -> Arc<RuntimeState> {
+        self.runtime.read().await.clone()
+    }
+
+    /// Atomically validate and swap a new configuration without dropping in-flight traffic.
+    pub async fn reload(&self, new_config: Config) -> Result<(), KeyveilError> {
+        let next = Arc::new(RuntimeState::from_config(
+            new_config,
+            Arc::clone(&self.metrics),
+        )?);
+        let mut guard = self.runtime.write().await;
+        *guard = next;
+        info!("configuration reloaded successfully");
+        Ok(())
+    }
+}
+
+/// Serve Keyveil on an already-bound `TcpListener` until `shutdown` completes, with graceful drain.
+pub async fn serve_listener<F>(
+    listener: TcpListener,
+    state: AppState,
+    shutdown: F,
+) -> Result<(), KeyveilError>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let graceful = hyper_util::server::graceful::GracefulShutdown::new();
+    let server_builder = AutoServerBuilder::new(TokioExecutor::new());
+    let mut shutdown = Box::pin(shutdown);
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                info!("shutdown signal received; draining active connections");
+                break;
+            }
+            accepted = listener.accept() => {
+                let (stream, peer_addr) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        warn!(error = %e, "failed to accept TCP connection");
+                        continue;
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+                let io = TokioIo::new(stream);
+                let state = state.clone();
+
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let state = state.clone();
+                    async move {
+                        Ok::<_, Infallible>(handle_request(state, req, peer_addr).await)
+                    }
+                });
+
+                let conn = server_builder
+                    .serve_connection_with_upgrades(io, svc)
+                    .into_owned();
+                let watched = graceful.watch(conn);
+
+                tokio::spawn(async move {
+                    if let Err(err) = watched.await {
+                        warn!(peer = %peer_addr, error = %err, "connection error");
+                    }
+                });
+            }
+        }
+    }
+
+    let drain_secs = state.current().await.config.server.shutdown_timeout_secs;
+    tokio::select! {
+        _ = graceful.shutdown() => {
+            info!("all connections drained cleanly");
+        }
+        _ = tokio::time::sleep(Duration::from_secs(drain_secs)) => {
+            warn!(timeout_secs = drain_secs, "graceful drain timed out; closing remaining connections");
+        }
+    }
+
+    Ok(())
+}
+
+async fn handle_request(
+    app: AppState,
+    req: Request<Incoming>,
+    peer_addr: SocketAddr,
+) -> Response<ProxyBody> {
+    let started = Instant::now();
+    let rt = app.current().await;
+    let method = req.method().clone();
+    let raw_path = req.uri().path().to_string();
+
+    // 1. Built-in control plane endpoints under `/_keyveil`
+    if raw_path == "/_keyveil" || raw_path.starts_with("/_keyveil/") {
+        return handle_internal_route(&rt, &method, &raw_path);
+    }
+
+    // 2. Unauthenticated browser visit to `/` -> serve embedded Home Page when enabled
+    if rt.config.ui.enabled
+        && method == Method::GET
+        && raw_path == "/"
+        && !rt.authenticator.has_credentials(req.headers())
+    {
+        return html_response(StatusCode::OK, HOME_HTML);
+    }
+
+    // 3. Proxy path
+    match proxy_request(&rt, req, started).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            match &err {
+                ProxyError::Unauthorized(_) => rt.metrics.record_auth_failure(),
+                ProxyError::RateLimited { .. } => rt.metrics.record_rate_limited(),
+                _ => {}
+            }
+            let (status, code, message) = err.client_response();
+            warn!(
+                peer = %peer_addr,
+                method = %method,
+                status = status.as_u16(),
+                reason = %err.audit_reason(),
+                latency_ms,
+                "request rejected"
+            );
+            json_error_response(&err, status, code, message)
+        }
+    }
+}
+
+fn handle_internal_route(rt: &RuntimeState, method: &Method, path: &str) -> Response<ProxyBody> {
+    if method != Method::GET && method != Method::HEAD {
+        return json_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            r#"{"error":"method_not_allowed"}"#,
+        );
+    }
+
+    match path {
+        "/_keyveil/healthz" => json_response(StatusCode::OK, r#"{"status":"ok"}"#),
+        "/_keyveil/readyz" => {
+            let body = serde_json::json!({
+                "status": "ready",
+                "version": env!("CARGO_PKG_VERSION"),
+                "services": rt.config.services.len(),
+                "callers": rt.config.callers.len(),
+            });
+            json_response(StatusCode::OK, &body.to_string())
+        }
+        "/_keyveil/metrics" if rt.config.ui.expose_metrics => {
+            let text = rt.metrics.render_prometheus();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
+                .header("x-content-type-options", "nosniff")
+                .header("cache-control", "no-store")
+                .body(full_body(Bytes::from(text)))
+                .unwrap()
+        }
+        "/_keyveil/schema.json" if rt.config.ui.expose_schema => {
+            json_response(StatusCode::OK, &rt.schema_json)
+        }
+        "/_keyveil/info" if rt.config.ui.expose_topology => {
+            let info = build_public_info(&rt.config, rt.metrics.snapshot());
+            let body = serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_string());
+            json_response(StatusCode::OK, &body)
+        }
+        "/_keyveil" | "/_keyveil/" if rt.config.ui.enabled => {
+            html_response(StatusCode::OK, HOME_HTML)
+        }
+        _ => json_response(StatusCode::NOT_FOUND, r#"{"error":"not_found"}"#),
+    }
+}
+
+async fn proxy_request(
+    rt: &RuntimeState,
+    req: Request<Incoming>,
+    started: Instant,
+) -> Result<Response<ProxyBody>, ProxyError> {
+    // 1. Validate & normalize path BEFORE authentication/routing/policy
+    let raw_path = req.uri().path();
+    let normalized_path = sanitize_and_normalize_path(raw_path)?;
+    let raw_query = req.uri().query().map(str::to_string);
+    let method = req.method().clone();
+
+    // 2. Authenticate caller (Virtual Key or GCP Service Account OIDC JWT)
+    let auth_caller = rt.authenticator.authenticate(req.headers()).await?;
+    let caller_cfg = rt.authenticator.caller(auth_caller.caller_index);
+
+    // 3. Rate limit check per caller
+    if let Err(retry_after_secs) = rt.rate_limiter.check(&auth_caller.name) {
+        return Err(ProxyError::RateLimited { retry_after_secs });
+    }
+
+    // 4. Resolve backend service, secret URI, injection strategy, and enforce method/path policy
+    let route = resolve_route(
+        &rt.config,
+        caller_cfg,
+        &method,
+        req.headers(),
+        &normalized_path,
+    )?;
+
+    // 5. Enforce maximum request body size
+    let max_body = route
+        .service
+        .max_request_body_bytes
+        .unwrap_or(rt.config.security.max_request_body_bytes);
+
+    let (parts, incoming_body) = req.into_parts();
+    let body_bytes = Limited::new(incoming_body, max_body)
+        .collect()
+        .await
+        .map_err(|_| ProxyError::PayloadTooLarge)?
+        .to_bytes();
+
+    let timeout_secs = route
+        .service
+        .timeout_secs
+        .unwrap_or(rt.config.server.request_timeout_secs);
+
+    // 6. Fetch real secret (zeroized, cached, single-flight) and exchange OAuth2 token if configured
+    let secret = rt
+        .secrets
+        .get(route.secret_uri)
+        .await
+        .map_err(|e| ProxyError::SecretError(e.to_string()))?;
+    let mut effective_secret = resolve_effective_secret(rt, route.inject, &secret).await?;
+
+    // 7. Dispatch upstream (with optional single retry after cache invalidation on 401)
+    let mut upstream_resp = dispatch_upstream(
+        rt,
+        &method,
+        &parts.headers,
+        &route.service.upstream,
+        &route.upstream_path,
+        raw_query.as_deref(),
+        &route.service.static_headers,
+        route.inject,
+        &effective_secret,
+        body_bytes.clone(),
+        Duration::from_secs(timeout_secs),
+    )
+    .await?;
+
+    if upstream_resp.status() == StatusCode::UNAUTHORIZED && rt.config.secrets.retry_on_401 {
+        let mut invalidated = rt.secrets.invalidate_if_eligible(route.secret_uri).await;
+        if let InjectConfig::Oauth2ClientCredentials {
+            token_url,
+            client_id,
+            scope,
+            extra_params,
+            ..
+        } = route.inject
+        {
+            if rt
+                .oauth2
+                .invalidate_if_eligible(
+                    token_url,
+                    client_id,
+                    &secret,
+                    scope.as_deref(),
+                    extra_params,
+                )
+                .await
+            {
+                invalidated = true;
+            }
+        }
+        if invalidated {
+            if let Ok(fresh_secret) = rt.secrets.get(route.secret_uri).await {
+                if let Ok(fresh_effective) =
+                    resolve_effective_secret(rt, route.inject, &fresh_secret).await
+                {
+                    effective_secret = fresh_effective;
+                    upstream_resp = dispatch_upstream(
+                        rt,
+                        &method,
+                        &parts.headers,
+                        &route.service.upstream,
+                        &route.upstream_path,
+                        raw_query.as_deref(),
+                        &route.service.static_headers,
+                        route.inject,
+                        &effective_secret,
+                        body_bytes,
+                        Duration::from_secs(timeout_secs),
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+
+    let status = upstream_resp.status();
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    // 8. Structured audit log (NEVER logs secrets, auth headers, or query params)
+    let auth_kind = match auth_caller.method {
+        AuthMethod::VirtualKey => "virtual_key",
+        AuthMethod::GcpServiceAccountOidc => "gcp_oidc",
+    };
+    info!(
+        caller = %auth_caller.name,
+        principal = %auth_caller.principal,
+        auth_method = auth_kind,
+        service = %route.service_name,
+        method = %method,
+        path = %route.upstream_path,
+        status = status.as_u16(),
+        latency_ms,
+        decision = "allow",
+        "proxied request"
+    );
+    rt.metrics
+        .record_proxy_request(&route.service_name, status.as_u16(), latency_ms);
+
+    // 9. Build downstream response (strip hop-by-hop; scrub echoed secrets on 4xx/5xx; stream 2xx/3xx)
+    let (resp_parts, resp_body) = upstream_resp.into_parts();
+    let cleaned_headers = strip_response_hop_by_hop(&resp_parts.headers);
+
+    if status.as_u16() >= 400 && rt.config.security.scrub_error_responses {
+        let scrub_limit = rt.config.security.scrub_max_bytes;
+        let collected = Limited::new(resp_body, scrub_limit).collect().await;
+        match collected {
+            Ok(col) => {
+                let raw_bytes = col.to_bytes();
+                let (scrubbed, did_scrub) =
+                    scrub_secret_bytes(&raw_bytes, effective_secret.expose(), route.inject);
+                if did_scrub {
+                    rt.metrics.record_scrubbed_response();
+                    warn!(
+                        caller = %auth_caller.name,
+                        service = %route.service_name,
+                        status = status.as_u16(),
+                        "scrubbed echoed secret from upstream error response"
+                    );
+                }
+                let mut builder = Response::builder().status(status);
+                if let Some(hdrs) = builder.headers_mut() {
+                    for (k, v) in cleaned_headers {
+                        if let Some(name) = k {
+                            if name != http::header::CONTENT_LENGTH
+                                && name != http::header::TRANSFER_ENCODING
+                            {
+                                hdrs.append(name, v);
+                            }
+                        }
+                    }
+                    hdrs.insert(
+                        http::header::CONTENT_LENGTH,
+                        HeaderValue::from_str(&scrubbed.len().to_string()).unwrap(),
+                    );
+                }
+                return Ok(builder.body(full_body(scrubbed)).unwrap());
+            }
+            Err(_) => {
+                // Error response exceeded scrub_max_bytes: return safe generic upstream error
+                // instead of risking leaking an echoed secret in an oversized error body.
+                error!(
+                    service = %route.service_name,
+                    status = status.as_u16(),
+                    "upstream error body exceeded scrub_max_bytes; returning sanitized error"
+                );
+                return Ok(json_response(
+                    status,
+                    r#"{"error":"upstream_error","message":"Upstream returned an error response"}"#,
+                ));
+            }
+        }
+    }
+
+    // Zero-copy streaming passthrough for 2xx / 3xx (including SSE & chunked streams)
+    let mut builder = Response::builder().status(status);
+    if let Some(hdrs) = builder.headers_mut() {
+        for (k, v) in cleaned_headers {
+            if let Some(name) = k {
+                hdrs.append(name, v);
+            }
+        }
+    }
+    Ok(builder.body(resp_body.boxed()).unwrap())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_upstream(
+    rt: &RuntimeState,
+    method: &Method,
+    incoming_headers: &HeaderMap,
+    upstream_base: &str,
+    upstream_path: &str,
+    incoming_query: Option<&str>,
+    static_headers: &std::collections::BTreeMap<String, String>,
+    inject: &InjectConfig,
+    secret: &SecretValue,
+    body: Bytes,
+    timeout: Duration,
+) -> Result<Response<Incoming>, ProxyError> {
+    let target_url =
+        build_upstream_url(upstream_base, upstream_path, incoming_query, inject, secret)?;
+    let authority = target_url
+        .host_str()
+        .map(|h| match target_url.port() {
+            Some(p) => format!("{h}:{p}"),
+            None => h.to_string(),
+        })
+        .ok_or_else(|| ProxyError::UpstreamError("upstream URL missing host".to_string()))?;
+
+    let uri: Uri = target_url
+        .as_str()
+        .parse()
+        .map_err(|e| ProxyError::UpstreamError(format!("invalid target URI: {e}")))?;
+
+    let mut req_builder = Request::builder().method(method.clone()).uri(uri);
+    let headers = req_builder
+        .headers_mut()
+        .ok_or_else(|| ProxyError::UpstreamError("failed to access request headers".to_string()))?;
+
+    // Copy safe headers (strip hop-by-hop, incoming virtual creds, host, cookies)
+    copy_sanitized_request_headers(incoming_headers, headers, &rt.config.security);
+
+    // Set canonical upstream Host
+    headers.insert(
+        http::header::HOST,
+        HeaderValue::from_str(&authority)
+            .map_err(|e| ProxyError::UpstreamError(format!("invalid upstream host header: {e}")))?,
+    );
+
+    // Apply static service headers first (so secret injection can never be overridden by static headers)
+    for (k, v) in static_headers {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            headers.insert(name, val);
+        }
+    }
+
+    // Inject the real secret
+    inject_secret_header(headers, inject, secret)?;
+
+    let out_req = req_builder
+        .body(Full::new(body))
+        .map_err(|e| ProxyError::UpstreamError(format!("failed to build upstream request: {e}")))?;
+
+    let resp = tokio::time::timeout(timeout, rt.http_client.request(out_req))
+        .await
+        .map_err(|_| ProxyError::UpstreamTimeout)?
+        .map_err(|e| ProxyError::UpstreamError(e.to_string()))?;
+
+    Ok(resp)
+}
+
+fn build_upstream_url(
+    upstream_base: &str,
+    upstream_path: &str,
+    incoming_query: Option<&str>,
+    inject: &InjectConfig,
+    secret: &SecretValue,
+) -> Result<Url, ProxyError> {
+    let mut url = Url::parse(upstream_base)
+        .map_err(|e| ProxyError::UpstreamError(format!("invalid upstream base URL: {e}")))?;
+
+    // Combine any base path on the upstream with the normalized request path
+    let base_path = url.path().trim_end_matches('/');
+    let combined_path = if base_path.is_empty() {
+        upstream_path.to_string()
+    } else if upstream_path == "/" {
+        base_path.to_string()
+    } else {
+        format!("{base_path}{upstream_path}")
+    };
+    url.set_path(&combined_path);
+
+    // Combine incoming query params with optional injected query secret
+    let mut query_parts: Vec<String> = Vec::new();
+    if let Some(q) = incoming_query {
+        if !q.is_empty() {
+            query_parts.push(q.to_string());
+        }
+    }
+    if let InjectConfig::Query { param } = inject {
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair(param, secret.expose())
+            .finish();
+        query_parts.push(encoded);
+    }
+    if !query_parts.is_empty() {
+        url.set_query(Some(&query_parts.join("&")));
+    }
+
+    Ok(url)
+}
+
+fn inject_secret_header(
+    headers: &mut HeaderMap,
+    inject: &InjectConfig,
+    secret: &SecretValue,
+) -> Result<(), ProxyError> {
+    match inject {
+        InjectConfig::Bearer => {
+            let val =
+                HeaderValue::from_str(&format!("Bearer {}", secret.expose())).map_err(|_| {
+                    ProxyError::SecretError("secret contains invalid HTTP header bytes".to_string())
+                })?;
+            headers.insert(http::header::AUTHORIZATION, val);
+        }
+        InjectConfig::Header { name, prefix } => {
+            let hdr_name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| ProxyError::SecretError(format!("invalid header name '{name}'")))?;
+            let val =
+                HeaderValue::from_str(&format!("{prefix}{}", secret.expose())).map_err(|_| {
+                    ProxyError::SecretError("secret contains invalid HTTP header bytes".to_string())
+                })?;
+            headers.insert(hdr_name, val);
+        }
+        InjectConfig::Basic { username } => {
+            let raw = match username {
+                Some(u) => format!("{u}:{}", secret.expose()),
+                None => secret.expose().to_string(),
+            };
+            let encoded = STANDARD.encode(raw.as_bytes());
+            let val = HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|_| {
+                ProxyError::SecretError("failed to encode basic auth header".to_string())
+            })?;
+            headers.insert(http::header::AUTHORIZATION, val);
+        }
+        InjectConfig::Query { .. } => {
+            // Already injected into URL query string
+        }
+        InjectConfig::Oauth2ClientCredentials { .. } => {
+            let val =
+                HeaderValue::from_str(&format!("Bearer {}", secret.expose())).map_err(|_| {
+                    ProxyError::SecretError(
+                        "oauth2 access token contains invalid HTTP header bytes".to_string(),
+                    )
+                })?;
+            headers.insert(http::header::AUTHORIZATION, val);
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_effective_secret(
+    rt: &RuntimeState,
+    inject: &InjectConfig,
+    raw_secret: &SecretValue,
+) -> Result<SecretValue, ProxyError> {
+    match inject {
+        InjectConfig::Oauth2ClientCredentials {
+            token_url,
+            client_id,
+            scope,
+            auth_method,
+            extra_params,
+        } => rt
+            .oauth2
+            .get_access_token(
+                token_url,
+                client_id,
+                raw_secret,
+                scope.as_deref(),
+                *auth_method,
+                extra_params,
+            )
+            .await
+            .map_err(|e| ProxyError::SecretError(e.to_string())),
+        _ => Ok(raw_secret.clone()),
+    }
+}
+
+fn copy_sanitized_request_headers(
+    incoming: &HeaderMap,
+    outgoing: &mut HeaderMap,
+    security: &crate::config::SecurityConfig,
+) {
+    let mut blocked: HashSet<String> = [
+        // Hop-by-hop (RFC 9110)
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        // Authority & framing (recomputed for upstream)
+        "host",
+        "content-length",
+        // Caller virtual credentials & routing headers (NEVER leaked upstream)
+        "authorization",
+        "x-serverless-authorization",
+        "x-api-key",
+        "x-keyveil-key",
+        "private-token",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    blocked.insert(security.service_header.to_ascii_lowercase());
+    for h in &security.virtual_key_headers {
+        blocked.insert(h.to_ascii_lowercase());
+    }
+    if security.strip_cookies {
+        blocked.insert("cookie".to_string());
+    }
+
+    // Also strip any headers explicitly listed in incoming `Connection:`
+    for val in incoming.get_all(http::header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let t = token.trim().to_ascii_lowercase();
+                if !t.is_empty() {
+                    blocked.insert(t);
+                }
+            }
+        }
+    }
+
+    for (name, val) in incoming {
+        if !blocked.contains(name.as_str()) {
+            outgoing.append(name.clone(), val.clone());
+        }
+    }
+}
+
+fn strip_response_hop_by_hop(incoming: &HeaderMap) -> HeaderMap {
+    let mut blocked: HashSet<String> = [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "upgrade",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    for val in incoming.get_all(http::header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let t = token.trim().to_ascii_lowercase();
+                if !t.is_empty() {
+                    blocked.insert(t);
+                }
+            }
+        }
+    }
+
+    let mut out = HeaderMap::new();
+    for (name, val) in incoming {
+        if !blocked.contains(name.as_str()) {
+            out.append(name.clone(), val.clone());
+        }
+    }
+    out
+}
+
+/// Scrub raw, URL-encoded, and Basic-encoded forms of the real secret from an error body.
+pub fn scrub_secret_bytes(body: &[u8], secret: &str, inject: &InjectConfig) -> (Bytes, bool) {
+    if secret.len() < 4 || body.is_empty() {
+        return (Bytes::copy_from_slice(body), false);
+    }
+
+    let mut needles: Vec<String> = vec![secret.to_string()];
+
+    // URL-encoded form
+    let encoded: String = url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
+    if encoded != secret {
+        needles.push(encoded);
+    }
+
+    // Basic auth base64 form
+    if let InjectConfig::Basic { username } = inject {
+        let raw = match username {
+            Some(u) => format!("{u}:{secret}"),
+            None => secret.to_string(),
+        };
+        needles.push(STANDARD.encode(raw.as_bytes()));
+    }
+
+    // UTF-8 fast path (covers almost all HTTP error payloads: JSON, HTML, text)
+    if let Ok(text) = std::str::from_utf8(body) {
+        let mut out = text.to_string();
+        let mut changed = false;
+        for needle in &needles {
+            if !needle.is_empty() && out.contains(needle.as_str()) {
+                out = out.replace(needle.as_str(), "[REDACTED]");
+                changed = true;
+            }
+        }
+        if changed {
+            return (Bytes::from(out), true);
+        }
+        return (Bytes::copy_from_slice(body), false);
+    }
+
+    // Non-UTF-8 binary fallback: check raw byte match
+    let mut data = body.to_vec();
+    let mut changed = false;
+    for needle in &needles {
+        let nb = needle.as_bytes();
+        if nb.is_empty() {
+            continue;
+        }
+        while let Some(pos) = data.windows(nb.len()).position(|w| w == nb) {
+            data.splice(pos..pos + nb.len(), b"[REDACTED]".iter().copied());
+            changed = true;
+        }
+    }
+    (Bytes::from(data), changed)
+}
+
+fn full_body(bytes: Bytes) -> ProxyBody {
+    Full::new(bytes).map_err(|never| match never {}).boxed()
+}
+
+fn json_response(status: StatusCode, json: &str) -> Response<ProxyBody> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json; charset=utf-8")
+        .header("x-content-type-options", "nosniff")
+        .header("x-frame-options", "DENY")
+        .header("referrer-policy", "no-referrer")
+        .header("cache-control", "no-store")
+        .body(full_body(Bytes::from(json.to_string())))
+        .unwrap()
+}
+
+fn json_error_response(
+    err: &ProxyError,
+    status: StatusCode,
+    code: &str,
+    message: &str,
+) -> Response<ProxyBody> {
+    let payload = serde_json::json!({
+        "error": code,
+        "message": message,
+    })
+    .to_string();
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header("content-type", "application/json; charset=utf-8")
+        .header("x-content-type-options", "nosniff")
+        .header("x-frame-options", "DENY")
+        .header("referrer-policy", "no-referrer")
+        .header("cache-control", "no-store");
+
+    if let ProxyError::RateLimited { retry_after_secs } = err {
+        builder = builder.header("retry-after", retry_after_secs.to_string());
+    }
+
+    builder.body(full_body(Bytes::from(payload))).unwrap()
+}
+
+fn html_response(status: StatusCode, html: &str) -> Response<ProxyBody> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "text/html; charset=utf-8")
+        .header("x-content-type-options", "nosniff")
+        .header("x-frame-options", "DENY")
+        .header("referrer-policy", "no-referrer")
+        .header(
+            "content-security-policy",
+            "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
+        )
+        .body(full_body(Bytes::from(html.to_string())))
+        .unwrap()
+}

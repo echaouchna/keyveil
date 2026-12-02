@@ -1,0 +1,73 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keyveil
+  labels:
+    app.kubernetes.io/name: keyveil
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: keyveil
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: keyveil
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/_keyveil/metrics"
+        prometheus.io/port: "8080"
+    spec:
+      serviceAccountName: keyveil
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: keyveil
+          image: ghcr.io/echaouchna/keyveil:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: KEYVEIL_CONFIG
+              value: /etc/keyveil/keyveil.yaml
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          readinessProbe:
+            httpGet:
+              path: /_keyveil/readyz
+              port: http
+            initialDelaySeconds: 1
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /_keyveil/healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 15
+          volumeMounts:
+            - name: config
+              mountPath: /etc/keyveil
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: keyveil-config

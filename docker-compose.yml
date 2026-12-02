@@ -1,0 +1,15 @@
+services:
+  keyveil:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      KEYVEIL_CONFIG: /etc/keyveil/keyveil.yaml
+      DEMO_UPSTREAM_TOKEN: "real-secret-hidden-inside-keyveil"
+    volumes:
+      - ./examples/keyveil.quickstart.yaml:/etc/keyveil/keyveil.yaml:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

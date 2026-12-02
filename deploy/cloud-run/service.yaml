@@ -1,0 +1,54 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: keyveil
+  annotations:
+    run.googleapis.com/ingress: internal-and-cloud-load-balancing
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "10"
+        run.googleapis.com/execution-environment: gen2
+        run.googleapis.com/cpu-throttling: "false"
+    spec:
+      serviceAccountName: keyveil-runtime@PROJECT_ID.iam.gserviceaccount.com
+      containerConcurrency: 250
+      timeoutSeconds: 180
+      containers:
+        - image: REGION-docker.pkg.dev/PROJECT_ID/keyveil/keyveil:latest
+          ports:
+            - name: http1
+              containerPort: 8080
+          env:
+            - name: KEYVEIL_CONFIG
+              value: /etc/keyveil/keyveil.yaml
+            - name: RUST_LOG
+              value: info
+          resources:
+            limits:
+              cpu: "1"
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/keyveil
+              readOnly: true
+          startupProbe:
+            httpGet:
+              path: /_keyveil/readyz
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /_keyveil/healthz
+              port: 8080
+            periodSeconds: 15
+      volumes:
+        - name: config
+          secret:
+            secretName: keyveil-config
+            items:
+              - key: latest
+                path: keyveil.yaml

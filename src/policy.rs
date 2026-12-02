@@ -1,0 +1,321 @@
+use http::{HeaderMap, Method};
+
+use crate::config::{CallerConfig, Config, InjectConfig, ServiceBinding, ServiceConfig};
+use crate::error::ProxyError;
+
+/// Result of resolving a request against caller permissions, routing rules, and security policies.
+pub struct ResolvedRoute<'a> {
+    pub service_name: String,
+    pub service: &'a ServiceConfig,
+    pub binding: &'a ServiceBinding,
+    pub secret_uri: &'a str,
+    pub inject: &'a InjectConfig,
+    /// Normalized path to append to the upstream base URL (always starts with `/`).
+    pub upstream_path: String,
+}
+
+/// Strictly validate and normalize an incoming HTTP path before routing or policy evaluation.
+///
+/// Rejects:
+/// - non-leading-slash paths
+/// - null bytes (`\0` / `%00`)
+/// - backslashes (`\` / `%5c`)
+/// - percent-encoded dot segments (`%2e` / `%252e`) or literal `.` / `..` segments
+/// - ASCII control characters
+pub fn sanitize_and_normalize_path(raw_path: &str) -> Result<String, ProxyError> {
+    if !raw_path.starts_with('/') {
+        return Err(ProxyError::BadRequest(
+            "path must start with '/'".to_string(),
+        ));
+    }
+
+    // Reject control chars, backslashes, and dangerous percent-encodings in raw input
+    let lower = raw_path.to_ascii_lowercase();
+    if raw_path
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b == b'\\')
+    {
+        return Err(ProxyError::BadRequest(
+            "path contains control characters or backslash".to_string(),
+        ));
+    }
+    if lower.contains("%00")
+        || lower.contains("%5c")
+        || lower.contains("%2f")
+        || lower.contains("%2e")
+        || lower.contains("%252e")
+        || lower.contains("%252f")
+    {
+        return Err(ProxyError::BadRequest(
+            "path contains disallowed percent-encoded traversal sequence".to_string(),
+        ));
+    }
+
+    // Collapse repeated slashes and reject `.` or `..` segments
+    let trailing_slash = raw_path.len() > 1 && raw_path.ends_with('/');
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in raw_path.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return Err(ProxyError::BadRequest(
+                "path traversal segments ('.' / '..') are rejected".to_string(),
+            ));
+        }
+        segments.push(seg);
+    }
+
+    if segments.is_empty() {
+        return Ok("/".to_string());
+    }
+
+    let mut out = String::with_capacity(raw_path.len());
+    for seg in segments {
+        out.push('/');
+        out.push_str(seg);
+    }
+    if trailing_slash {
+        out.push('/');
+    }
+    Ok(out)
+}
+
+/// Resolve which upstream service, secret, injection mode, and upstream path apply to this request.
+pub fn resolve_route<'a>(
+    config: &'a Config,
+    caller: &'a CallerConfig,
+    method: &Method,
+    headers: &HeaderMap,
+    normalized_path: &str,
+) -> Result<ResolvedRoute<'a>, ProxyError> {
+    let (service_name, upstream_path) =
+        identify_service_and_path(config, caller, headers, normalized_path)?;
+
+    let service = config
+        .services
+        .get(&service_name)
+        .ok_or(ProxyError::ServiceNotFound("unknown_service"))?;
+
+    // Caller must be explicitly bound to the resolved service
+    let binding = caller
+        .services
+        .iter()
+        .find(|b| b.service == service_name)
+        .ok_or(ProxyError::Forbidden("service_not_bound_to_caller"))?;
+
+    // Enforce method and path policies on the normalized upstream path
+    enforce_policy(binding, method, &upstream_path)?;
+
+    let secret_uri = binding
+        .secret
+        .as_deref()
+        .or(service.secret.as_deref())
+        .ok_or_else(|| ProxyError::SecretError("no secret configured for route".to_string()))?;
+
+    let inject = binding.inject.as_ref().unwrap_or(&service.inject);
+
+    Ok(ResolvedRoute {
+        service_name,
+        service,
+        binding,
+        secret_uri,
+        inject,
+        upstream_path,
+    })
+}
+
+fn identify_service_and_path(
+    config: &Config,
+    caller: &CallerConfig,
+    headers: &HeaderMap,
+    normalized_path: &str,
+) -> Result<(String, String), ProxyError> {
+    // 1. Explicit service header (e.g. X-Keyveil-Service: gitlab)
+    let svc_header = config.security.service_header.to_ascii_lowercase();
+    if let Some(val) = headers
+        .get(svc_header.as_str())
+        .and_then(|v| v.to_str().ok())
+    {
+        let name = val.trim();
+        if !name.is_empty() {
+            let upstream_path = strip_matching_prefix(config, name, normalized_path);
+            return Ok((name.to_string(), upstream_path));
+        }
+    }
+
+    // 2. Host-based routing (strip optional :port)
+    if let Some(host_val) = headers.get("host").and_then(|v| v.to_str().ok()) {
+        let host = host_val
+            .split(':')
+            .next()
+            .unwrap_or(host_val)
+            .trim()
+            .to_ascii_lowercase();
+        if !host.is_empty() {
+            for (name, svc) in &config.services {
+                if svc.hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+                    return Ok((name.clone(), normalized_path.to_string()));
+                }
+            }
+        }
+    }
+
+    // 3. Explicit configured path_prefix match (longest prefix wins)
+    let mut best_prefix_match: Option<(&str, &ServiceConfig, &str)> = None;
+    for (name, svc) in &config.services {
+        if let Some(ref prefix) = svc.path_prefix {
+            let clean = prefix.trim_end_matches('/');
+            if normalized_path == clean || normalized_path.starts_with(&format!("{clean}/")) {
+                let is_longer = best_prefix_match
+                    .map(|(_, _, p)| clean.len() > p.len())
+                    .unwrap_or(true);
+                if is_longer {
+                    best_prefix_match = Some((name.as_str(), svc, clean));
+                }
+            }
+        }
+    }
+    if let Some((name, svc, prefix)) = best_prefix_match {
+        let rest = if svc.strip_prefix {
+            let stripped = &normalized_path[prefix.len()..];
+            if stripped.is_empty() {
+                "/".to_string()
+            } else {
+                stripped.to_string()
+            }
+        } else {
+            normalized_path.to_string()
+        };
+        return Ok((name.to_string(), rest));
+    }
+
+    // 4. Built-in /s/<service>/... path routing
+    if config.security.enable_path_routing {
+        if let Some(after_s) = normalized_path.strip_prefix("/s/") {
+            let (svc_seg, rest) = match after_s.split_once('/') {
+                Some((s, r)) => (s, format!("/{r}")),
+                None => (after_s, "/".to_string()),
+            };
+            if !svc_seg.is_empty() && config.services.contains_key(svc_seg) {
+                return Ok((svc_seg.to_string(), rest));
+            }
+        }
+    }
+
+    // 5. Pure Magic: caller bound to exactly one service -> route transparently!
+    if caller.services.len() == 1 {
+        let name = caller.services[0].service.clone();
+        return Ok((name, normalized_path.to_string()));
+    }
+
+    // 6. Caller's configured default_service fallback
+    if let Some(ref def) = caller.default_service {
+        return Ok((def.clone(), normalized_path.to_string()));
+    }
+
+    Err(ProxyError::ServiceNotFound("ambiguous_or_unknown_service"))
+}
+
+fn strip_matching_prefix(config: &Config, service_name: &str, normalized_path: &str) -> String {
+    if let Some(svc) = config.services.get(service_name) {
+        if svc.strip_prefix {
+            if let Some(ref prefix) = svc.path_prefix {
+                let clean = prefix.trim_end_matches('/');
+                if normalized_path == clean {
+                    return "/".to_string();
+                }
+                if let Some(rest) = normalized_path.strip_prefix(&format!("{clean}/")) {
+                    return format!("/{rest}");
+                }
+            }
+        }
+    }
+    normalized_path.to_string()
+}
+
+fn enforce_policy(binding: &ServiceBinding, method: &Method, path: &str) -> Result<(), ProxyError> {
+    // Method allowlist
+    if !binding.allow_methods.is_empty() {
+        let req_m = method.as_str();
+        let allowed = binding
+            .allow_methods
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(req_m));
+        if !allowed {
+            return Err(ProxyError::Forbidden("method_not_allowed"));
+        }
+    }
+
+    // Deny paths ALWAYS evaluated first
+    for pattern in &binding.deny_paths {
+        if path_glob_match(pattern, path) {
+            return Err(ProxyError::Forbidden("path_explicitly_denied"));
+        }
+    }
+
+    // Allow paths (when non-empty, at least one must match)
+    if !binding.allow_paths.is_empty() {
+        let allowed = binding.allow_paths.iter().any(|p| path_glob_match(p, path));
+        if !allowed {
+            return Err(ProxyError::Forbidden("path_not_allowed"));
+        }
+    }
+
+    Ok(())
+}
+
+/// Path-aware glob matcher:
+/// - `**` matches zero or more characters including `/`
+/// - `*` matches zero or more characters EXCEPT `/`
+/// - `?` matches any single character EXCEPT `/`
+pub fn path_glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut memo = vec![vec![None; t.len() + 1]; p.len() + 1];
+    glob_dp(&p, &t, 0, 0, true, &mut memo)
+}
+
+/// Simple glob matcher where `*` matches any sequence of characters (e.g. for emails).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut memo = vec![vec![None; t.len() + 1]; p.len() + 1];
+    glob_dp(&p, &t, 0, 0, false, &mut memo)
+}
+
+fn glob_dp(
+    p: &[char],
+    t: &[char],
+    pi: usize,
+    ti: usize,
+    path_aware: bool,
+    memo: &mut [Vec<Option<bool>>],
+) -> bool {
+    if let Some(cached) = memo[pi][ti] {
+        return cached;
+    }
+
+    let result = if pi == p.len() {
+        ti == t.len()
+    } else if path_aware && p[pi] == '*' && pi + 1 < p.len() && p[pi + 1] == '*' {
+        // `**` matches 0 or more of any char including `/`
+        glob_dp(p, t, pi + 2, ti, path_aware, memo)
+            || (ti < t.len() && glob_dp(p, t, pi, ti + 1, path_aware, memo))
+    } else if p[pi] == '*' {
+        // `*` matches 0 or more non-`/` chars in path_aware mode, or any char otherwise
+        glob_dp(p, t, pi + 1, ti, path_aware, memo)
+            || (ti < t.len()
+                && (!path_aware || t[ti] != '/')
+                && glob_dp(p, t, pi, ti + 1, path_aware, memo))
+    } else if p[pi] == '?' {
+        ti < t.len()
+            && (!path_aware || t[ti] != '/')
+            && glob_dp(p, t, pi + 1, ti + 1, path_aware, memo)
+    } else {
+        ti < t.len() && p[pi] == t[ti] && glob_dp(p, t, pi + 1, ti + 1, path_aware, memo)
+    };
+
+    memo[pi][ti] = Some(result);
+    result
+}

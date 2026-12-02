@@ -1,0 +1,763 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Config",
+  "description": "Top-level Keyveil configuration.",
+  "type": "object",
+  "properties": {
+    "callers": {
+      "description": "Authorized callers (virtual keys and/or GCP service accounts) and their bindings.",
+      "default": [],
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/CallerConfig"
+      }
+    },
+    "oidc": {
+      "description": "OIDC verification settings for GCP Service Account identity tokens.",
+      "default": {
+        "audience": null,
+        "issuers": [
+          "https://accounts.google.com",
+          "accounts.google.com"
+        ],
+        "jwks_cache_ttl_secs": 3600,
+        "jwks_url": "https://www.googleapis.com/oauth2/v3/certs"
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/OidcConfig"
+        }
+      ]
+    },
+    "secrets": {
+      "description": "Secret cache & provider settings (GCP Secret Manager, env, file, static).",
+      "default": {
+        "cache_ttl_secs": 300,
+        "gcp": {
+          "api_endpoint": "https://secretmanager.googleapis.com",
+          "credentials_file": null,
+          "default_project": null,
+          "metadata_endpoint": "http://metadata.google.internal",
+          "token_endpoint": "https://oauth2.googleapis.com/token"
+        },
+        "refresh_cooldown_secs": 10,
+        "retry_on_401": true
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/SecretsConfig"
+        }
+      ]
+    },
+    "security": {
+      "description": "Security hardening options (secret scrubbing, header stripping, body caps).",
+      "default": {
+        "enable_path_routing": true,
+        "max_request_body_bytes": 10485760,
+        "scrub_error_responses": true,
+        "scrub_max_bytes": 65536,
+        "service_header": "x-keyveil-service",
+        "strip_cookies": true,
+        "virtual_key_headers": []
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/SecurityConfig"
+        }
+      ]
+    },
+    "server": {
+      "description": "HTTP listener, timeouts, limits, and shutdown behavior.",
+      "default": {
+        "connect_timeout_secs": 10,
+        "listen": "0.0.0.0:8080",
+        "log_format": "json",
+        "request_timeout_secs": 120,
+        "shutdown_timeout_secs": 15
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/ServerConfig"
+        }
+      ]
+    },
+    "services": {
+      "description": "Upstream backend services that Keyveil can proxy to.",
+      "default": {},
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/definitions/ServiceConfig"
+      }
+    },
+    "ui": {
+      "description": "Embedded Home Page & diagnostic endpoints (`/_keyveil/*`).",
+      "default": {
+        "enabled": true,
+        "expose_metrics": true,
+        "expose_schema": true,
+        "expose_topology": true
+      },
+      "allOf": [
+        {
+          "$ref": "#/definitions/UiConfig"
+        }
+      ]
+    },
+    "version": {
+      "description": "Configuration schema version (currently `\"1\"`).",
+      "default": "1",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "CallerConfig": {
+      "description": "Authorized caller identity and its service permissions.",
+      "type": "object",
+      "required": [
+        "name",
+        "services"
+      ],
+      "properties": {
+        "default_service": {
+          "description": "Optional default service when the caller has access to multiple services and the request specifies no prefix/host/header. Note: when `services` has exactly 1 entry, that service is chosen automatically (\"pure magic\" mode).",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "description": "Whether this caller is enabled (default: true). Set to `false` for instant soft-revocation.",
+          "default": true,
+          "type": "boolean"
+        },
+        "expires_at": {
+          "description": "Optional UTC expiration timestamp (RFC 3339, e.g. `\"2027-01-01T00:00:00Z\"`). Requests after this time are rejected.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "gcp_service_account": {
+          "description": "GCP Service Account email (exact or glob, e.g. `\"agent@my-proj.iam.gserviceaccount.com\"` or `\"*@my-proj.iam.gserviceaccount.com\"`). Authenticated via Google OIDC ID token in `Authorization: Bearer <jwt>`.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Unique human-readable caller identifier used in audit logs and metrics (e.g. `\"coding-agent\"`, `\"alice\"`).",
+          "type": "string"
+        },
+        "rate_limit": {
+          "description": "Optional per-caller rate limit.",
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "services": {
+          "description": "Services this caller may access, with optional per-caller secret override and method/path policies.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ServiceBinding"
+          }
+        },
+        "virtual_key_hash": {
+          "description": "SHA-256 hash of a virtual key (`sha256:<64 hex chars>`), generated via `keyveil keygen`.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "GcpSecretProviderConfig": {
+      "description": "Google Cloud Secret Manager provider configuration.",
+      "type": "object",
+      "properties": {
+        "api_endpoint": {
+          "description": "Override the Secret Manager API base URL (defaults to `https://secretmanager.googleapis.com`). Useful for Private Service Connect endpoints or testing.",
+          "default": "https://secretmanager.googleapis.com",
+          "type": "string"
+        },
+        "credentials_file": {
+          "description": "Path to a GCP Service Account JSON key file. When omitted, Keyveil uses `GOOGLE_APPLICATION_CREDENTIALS`, then GCE/Cloud Run/GKE metadata server, then local `gcloud` ADC.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "default_project": {
+          "description": "Default GCP project ID used for shorthand secret URIs like `gcp://my-secret`.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata_endpoint": {
+          "description": "Override the GCP Metadata Server base URL (defaults to `http://metadata.google.internal`).",
+          "default": "http://metadata.google.internal",
+          "type": "string"
+        },
+        "token_endpoint": {
+          "description": "Override the OAuth2 token endpoint (defaults to `https://oauth2.googleapis.com/token`).",
+          "default": "https://oauth2.googleapis.com/token",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "InjectConfig": {
+      "description": "Strategy for injecting the real secret into the upstream HTTP request.",
+      "oneOf": [
+        {
+          "description": "Sets `Authorization: Bearer <secret>`.",
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "bearer"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Sets `<name>: <prefix><secret>` (e.g. `PRIVATE-TOKEN: <secret>` or `Authorization: Token <secret>`).",
+          "type": "object",
+          "required": [
+            "name",
+            "type"
+          ],
+          "properties": {
+            "name": {
+              "description": "HTTP header name to inject.",
+              "type": "string"
+            },
+            "prefix": {
+              "description": "Optional literal prefix prepended to the secret (e.g. `\"Token \"` or `\"ApiKey \"`).",
+              "default": "",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "header"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Sets `Authorization: Basic base64(<username>:<secret>)`. If `username` is omitted, the secret itself is expected to be `user:pass`.",
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "basic"
+              ]
+            },
+            "username": {
+              "description": "Optional static username; when set, encodes `<username>:<secret>`.",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Appends `?<param>=<secret>` to the upstream query string (URL-encoded, never logged).",
+          "type": "object",
+          "required": [
+            "param",
+            "type"
+          ],
+          "properties": {
+            "param": {
+              "description": "Query parameter name (e.g. `\"api_key\"` or `\"key\"`).",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "query"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Exchanges the fetched secret (`client_secret`) for a cached OAuth2 `access_token` using `grant_type=client_credentials` and injects `Authorization: Bearer <access_token>`. Ideal for Microsoft Graph, SharePoint, Salesforce, SAP BTP/OData, ServiceNow, Okta, etc.",
+          "type": "object",
+          "required": [
+            "client_id",
+            "token_url",
+            "type"
+          ],
+          "properties": {
+            "auth_method": {
+              "description": "How client credentials are sent to `token_url`: `\"body\"` (default, Entra ID / Salesforce) or `\"basic\"` (SAP / Okta).",
+              "default": "body",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/OAuth2ClientAuth"
+                }
+              ]
+            },
+            "client_id": {
+              "description": "OAuth2 client ID (application ID).",
+              "type": "string"
+            },
+            "extra_params": {
+              "description": "Optional extra form parameters (e.g. `audience`, `resource`).",
+              "default": {},
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "scope": {
+              "description": "Optional OAuth2 scope (e.g. `\"https://graph.microsoft.com/.default\"`).",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "token_url": {
+              "description": "OAuth2 token endpoint URL (e.g. `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token`).",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "oauth2_client_credentials"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "LogFormat": {
+      "type": "string",
+      "enum": [
+        "json",
+        "pretty"
+      ]
+    },
+    "OAuth2ClientAuth": {
+      "description": "Client authentication method when calling an OAuth2 token endpoint.",
+      "oneOf": [
+        {
+          "description": "Send `client_id` and `client_secret` in the `application/x-www-form-urlencoded` body (default).",
+          "type": "string",
+          "enum": [
+            "body"
+          ]
+        },
+        {
+          "description": "Send `Authorization: Basic base64(client_id:client_secret)`.",
+          "type": "string",
+          "enum": [
+            "basic"
+          ]
+        }
+      ]
+    },
+    "OidcConfig": {
+      "description": "OIDC / JWT verification settings for GCP Service Account authentication.",
+      "type": "object",
+      "properties": {
+        "audience": {
+          "description": "Expected `aud` claim on incoming GCP OIDC identity tokens (e.g. `https://keyveil.example.com`). Required when any caller uses `gcp_service_account`.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "issuers": {
+          "description": "Allowed JWT issuers (defaults to Google's issuers: `https://accounts.google.com` and `accounts.google.com`).",
+          "default": [
+            "https://accounts.google.com",
+            "accounts.google.com"
+          ],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "jwks_cache_ttl_secs": {
+          "description": "Fallback JWKS cache TTL in seconds when the server doesn't send `Cache-Control` (default: 3600).",
+          "default": 3600,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "jwks_url": {
+          "description": "JWKS endpoint URL (defaults to `https://www.googleapis.com/oauth2/v3/certs`).",
+          "default": "https://www.googleapis.com/oauth2/v3/certs",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RateLimitConfig": {
+      "description": "Token-bucket rate limit configuration per caller.",
+      "type": "object",
+      "required": [
+        "requests_per_minute"
+      ],
+      "properties": {
+        "burst": {
+          "description": "Maximum short burst capacity (defaults to `max(1, requests_per_minute / 6)` if omitted).",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "requests_per_minute": {
+          "description": "Sustained requests allowed per minute.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "SecretsConfig": {
+      "description": "Secret cache & provider configuration.",
+      "type": "object",
+      "properties": {
+        "cache_ttl_secs": {
+          "description": "In-memory secret cache TTL in seconds (default: 300). Secrets are zeroized on drop.",
+          "default": 300,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "gcp": {
+          "description": "Google Cloud Secret Manager settings.",
+          "default": {
+            "api_endpoint": "https://secretmanager.googleapis.com",
+            "credentials_file": null,
+            "default_project": null,
+            "metadata_endpoint": "http://metadata.google.internal",
+            "token_endpoint": "https://oauth2.googleapis.com/token"
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/GcpSecretProviderConfig"
+            }
+          ]
+        },
+        "refresh_cooldown_secs": {
+          "description": "Minimum seconds between forced cache invalidations triggered by upstream `401` responses (default: 10).",
+          "default": 10,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "retry_on_401": {
+          "description": "Retry an idempotent/buffered request once after refreshing a secret on upstream `401` (default: true).",
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SecurityConfig": {
+      "description": "Global security hardening knobs.",
+      "type": "object",
+      "properties": {
+        "enable_path_routing": {
+          "description": "Allow `/s/<service>/...` automatic path prefix routing (default: true).",
+          "default": true,
+          "type": "boolean"
+        },
+        "max_request_body_bytes": {
+          "description": "Maximum incoming request body size in bytes (default: 10 MiB).",
+          "default": 10485760,
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "scrub_error_responses": {
+          "description": "Scrub the real injected secret if an upstream echoes it back in a 4xx/5xx error body.",
+          "default": true,
+          "type": "boolean"
+        },
+        "scrub_max_bytes": {
+          "description": "Maximum error response body size (bytes) buffered for secret scrubbing (default: 64 KiB).",
+          "default": 65536,
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "service_header": {
+          "description": "Header name callers can send to explicitly pick a service (default: `X-Keyveil-Service`).",
+          "default": "x-keyveil-service",
+          "type": "string"
+        },
+        "strip_cookies": {
+          "description": "Strip incoming `Cookie` headers before forwarding upstream (default: true).",
+          "default": true,
+          "type": "boolean"
+        },
+        "virtual_key_headers": {
+          "description": "Additional caller header names to read virtual keys from (besides `Authorization` and `X-API-Key`).",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ServerConfig": {
+      "description": "HTTP server listener and timeout configuration.",
+      "type": "object",
+      "properties": {
+        "connect_timeout_secs": {
+          "description": "TCP/TLS connect timeout to upstream backends, in seconds.",
+          "default": 10,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "listen": {
+          "description": "Bind address in `host:port` form. Overridden by `--listen` or `PORT` env var (Cloud Run).",
+          "default": "0.0.0.0:8080",
+          "type": "string"
+        },
+        "log_format": {
+          "description": "Structured log format: `\"json\"` (default, ideal for Cloud Run / prod) or `\"pretty\"`.",
+          "default": "json",
+          "allOf": [
+            {
+              "$ref": "#/definitions/LogFormat"
+            }
+          ]
+        },
+        "request_timeout_secs": {
+          "description": "End-to-end upstream response header timeout, in seconds.",
+          "default": 120,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "shutdown_timeout_secs": {
+          "description": "Maximum time to drain in-flight requests on SIGTERM/SIGINT, in seconds.",
+          "default": 15,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "ServiceBinding": {
+      "description": "Grants a caller access to a specific upstream service, with optional secret override and policy rules.",
+      "type": "object",
+      "required": [
+        "service"
+      ],
+      "properties": {
+        "allow_methods": {
+          "description": "Allowed HTTP methods (e.g. `[\"GET\", \"POST\"]`). Empty means all methods are allowed.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allow_paths": {
+          "description": "Allowed normalized path globs (e.g. `[\"/v1/chat/completions\", \"/v1/models/**\"]`). Empty means all paths are allowed.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny_paths": {
+          "description": "Denied normalized path globs evaluated BEFORE `allow_paths` (e.g. `[\"/v1/admin/**\"]`).",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "inject": {
+          "description": "Optional per-caller injection strategy override.",
+          "default": null,
+          "anyOf": [
+            {
+              "$ref": "#/definitions/InjectConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "secret": {
+          "description": "Optional per-caller secret URI override (e.g. `gcp://openai-team-a` instead of the service default).",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "service": {
+          "description": "Name of a service defined under top-level `services`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ServiceConfig": {
+      "description": "Configuration for a single upstream backend service.",
+      "type": "object",
+      "required": [
+        "inject",
+        "upstream"
+      ],
+      "properties": {
+        "description": {
+          "description": "Human-readable description shown on the Home Page (optional).",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hosts": {
+          "description": "Optional `Host` header values that automatically route to this service (e.g. `[\"openai.proxy.internal\"]`).",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "inject": {
+          "description": "How the resolved secret is injected into upstream requests.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/InjectConfig"
+            }
+          ]
+        },
+        "max_request_body_bytes": {
+          "description": "Optional per-service request body size limit override in bytes.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "path_prefix": {
+          "description": "Optional explicit path prefix that routes to this service (e.g. `\"/openai\"`). Stripped before forwarding unless `strip_prefix: false`.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secret": {
+          "description": "Default secret URI for this service (`gcp://...`, `env://...`, `file://...`, or `static://...` for dev). May be omitted if every caller binding overrides `secret` individually.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "static_headers": {
+          "description": "Optional static headers added to every request forwarded to this upstream (e.g. `anthropic-version: 2023-06-01`).",
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "strip_prefix": {
+          "description": "Strip `path_prefix` (or `/s/<service>`) before forwarding to the upstream (default: true).",
+          "default": true,
+          "type": "boolean"
+        },
+        "timeout_secs": {
+          "description": "Optional per-service upstream timeout override in seconds.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "upstream": {
+          "description": "Upstream base URL (`https://api.openai.com` or `http://internal-svc:8000`). Must not contain userinfo or fragments.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "UiConfig": {
+      "description": "Embedded Home Page and diagnostic endpoint settings.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Serve the embedded Home Page at `/_keyveil` and unauthenticated `GET /` (default: true).",
+          "default": true,
+          "type": "boolean"
+        },
+        "expose_metrics": {
+          "description": "Expose Prometheus metrics at `/_keyveil/metrics` (default: true).",
+          "default": true,
+          "type": "boolean"
+        },
+        "expose_schema": {
+          "description": "Expose JSON Schema at `/_keyveil/schema.json` (default: true).",
+          "default": true,
+          "type": "boolean"
+        },
+        "expose_topology": {
+          "description": "Expose non-sensitive topology metadata (service names, upstream hosts, auth counts) at `/_keyveil/info` (default: true). Secret values, secret URIs, virtual key hashes, and caller emails are NEVER exposed.",
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

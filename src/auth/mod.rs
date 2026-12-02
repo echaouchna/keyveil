@@ -1,0 +1,466 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use bytes::Bytes;
+use chrono::Utc;
+use http::{HeaderMap, Request};
+use http_body_util::{BodyExt, Full};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::sync::RwLock;
+
+use crate::config::{CallerConfig, OidcConfig};
+use crate::error::ProxyError;
+use crate::http_client::{build_http_client, HttpClient};
+use crate::policy::glob_match;
+
+/// Generate a cryptographically random virtual key and its `sha256:...` digest.
+pub fn generate_virtual_key(prefix: &str) -> (String, String) {
+    let mut id_bytes = [0u8; 4];
+    let mut secret_bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut id_bytes);
+    OsRng.fill_bytes(&mut secret_bytes);
+
+    let clean_prefix: String = prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let p = if clean_prefix.is_empty() {
+        "kvk"
+    } else {
+        clean_prefix.as_str()
+    };
+
+    let key = format!(
+        "{p}_{}_{}",
+        hex::encode(id_bytes),
+        URL_SAFE_NO_PAD.encode(secret_bytes)
+    );
+    let hash = hash_virtual_key(&key);
+    (key, hash)
+}
+
+/// Compute canonical `sha256:<lowercase-hex>` hash of a virtual key.
+pub fn hash_virtual_key(key: &str) -> String {
+    let digest = Sha256::digest(key.as_bytes());
+    format!("sha256:{}", hex::encode(digest))
+}
+
+/// How the caller authenticated on this request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMethod {
+    VirtualKey,
+    GcpServiceAccountOidc,
+}
+
+/// Authenticated caller context attached to an incoming request.
+#[derive(Debug, Clone)]
+pub struct AuthenticatedCaller {
+    pub caller_index: usize,
+    pub name: String,
+    pub method: AuthMethod,
+    pub principal: String,
+}
+
+struct CompiledVirtualKey {
+    caller_index: usize,
+    digest: [u8; 32],
+}
+
+struct CompiledSaRule {
+    caller_index: usize,
+    pattern: String,
+    is_exact: bool,
+}
+
+struct CachedJwks {
+    keys: HashMap<String, DecodingKey>,
+    fetched_at: Instant,
+    expires_at: Instant,
+}
+
+/// Stateless authenticator supporting virtual keys (constant-time SHA-256) and GCP SA OIDC JWTs.
+pub struct Authenticator {
+    callers: Vec<CallerConfig>,
+    virtual_keys: Vec<CompiledVirtualKey>,
+    sa_rules: Vec<CompiledSaRule>,
+    oidc: OidcConfig,
+    extra_vk_headers: Vec<String>,
+    jwks_cache: RwLock<Option<CachedJwks>>,
+    http_client: HttpClient<Full<Bytes>>,
+}
+
+impl Authenticator {
+    pub fn new(
+        callers: Vec<CallerConfig>,
+        oidc: OidcConfig,
+        extra_vk_headers: Vec<String>,
+    ) -> Self {
+        let mut virtual_keys = Vec::new();
+        let mut sa_rules = Vec::new();
+
+        for (idx, caller) in callers.iter().enumerate() {
+            if let Some(ref hash_str) = caller.virtual_key_hash {
+                if let Some(hex_part) = hash_str.strip_prefix("sha256:") {
+                    if let Ok(bytes) = hex::decode(hex_part) {
+                        if bytes.len() == 32 {
+                            let mut digest = [0u8; 32];
+                            digest.copy_from_slice(&bytes);
+                            virtual_keys.push(CompiledVirtualKey {
+                                caller_index: idx,
+                                digest,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(ref sa) = caller.gcp_service_account {
+                let pattern = sa.to_ascii_lowercase();
+                let is_exact = !pattern.contains('*') && !pattern.contains('?');
+                sa_rules.push(CompiledSaRule {
+                    caller_index: idx,
+                    pattern,
+                    is_exact,
+                });
+            }
+        }
+
+        // Exact SA matches are evaluated before wildcard globs
+        sa_rules.sort_by_key(|r| !r.is_exact);
+
+        Self {
+            callers,
+            virtual_keys,
+            sa_rules,
+            oidc,
+            extra_vk_headers: extra_vk_headers
+                .into_iter()
+                .map(|h| h.to_ascii_lowercase())
+                .collect(),
+            jwks_cache: RwLock::new(None),
+            http_client: build_http_client(Duration::from_secs(10)),
+        }
+    }
+
+    pub fn caller(&self, idx: usize) -> &CallerConfig {
+        &self.callers[idx]
+    }
+
+    /// Check whether the request carries any proxy credential header (used to distinguish
+    /// browser visits to the Home Page on `GET /` from proxied API calls).
+    pub fn has_credentials(&self, headers: &HeaderMap) -> bool {
+        !self.extract_tokens(headers).is_empty()
+    }
+
+    /// Authenticate an incoming request using either a virtual key or a GCP SA OIDC JWT.
+    pub async fn authenticate(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<AuthenticatedCaller, ProxyError> {
+        let tokens = self.extract_tokens(headers);
+        if tokens.is_empty() {
+            return Err(ProxyError::Unauthorized("missing_credentials"));
+        }
+
+        // 1. Try virtual key matching first (constant-time across all configured hashes)
+        for token in &tokens {
+            if let Some(idx) = self.match_virtual_key(token) {
+                let caller = &self.callers[idx];
+                check_caller_active(caller)?;
+                return Ok(AuthenticatedCaller {
+                    caller_index: idx,
+                    name: caller.name.clone(),
+                    method: AuthMethod::VirtualKey,
+                    principal: caller.name.clone(),
+                });
+            }
+        }
+
+        // 2. If any caller uses GCP SA OIDC and a token looks like a JWT, verify against JWKS
+        if !self.sa_rules.is_empty() {
+            for token in &tokens {
+                if looks_like_jwt(token) {
+                    let email = self.verify_gcp_oidc_jwt(token).await?;
+                    if let Some(idx) = self.match_service_account(&email) {
+                        let caller = &self.callers[idx];
+                        check_caller_active(caller)?;
+                        return Ok(AuthenticatedCaller {
+                            caller_index: idx,
+                            name: caller.name.clone(),
+                            method: AuthMethod::GcpServiceAccountOidc,
+                            principal: email,
+                        });
+                    }
+                    return Err(ProxyError::Forbidden("service_account_not_authorized"));
+                }
+            }
+        }
+
+        Err(ProxyError::Unauthorized("invalid_credentials"))
+    }
+
+    fn extract_tokens(&self, headers: &HeaderMap) -> Vec<String> {
+        let mut out = Vec::new();
+
+        // Authorization: Bearer <token> or raw token
+        for header_name in ["authorization", "x-serverless-authorization"] {
+            if let Some(val) = headers.get(header_name).and_then(|v| v.to_str().ok()) {
+                let trimmed = val.trim();
+                if let Some(bearer) = trimmed
+                    .strip_prefix("Bearer ")
+                    .or_else(|| trimmed.strip_prefix("bearer "))
+                {
+                    let t = bearer.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                } else if let Some(tok) = trimmed
+                    .strip_prefix("Token ")
+                    .or_else(|| trimmed.strip_prefix("ApiKey "))
+                {
+                    let t = tok.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                } else if !trimmed.is_empty() && !trimmed.contains(' ') {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+
+        // Standard API key headers (x-api-key, private-token, api-key) + configured custom headers
+        for name in ["x-api-key", "x-keyveil-key", "private-token"]
+            .into_iter()
+            .chain(self.extra_vk_headers.iter().map(String::as_str))
+        {
+            if let Some(val) = headers.get(name).and_then(|v| v.to_str().ok()) {
+                let t = val.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Constant-time scan across all configured virtual key SHA-256 digests.
+    fn match_virtual_key(&self, candidate: &str) -> Option<usize> {
+        if self.virtual_keys.is_empty() {
+            return None;
+        }
+        let candidate_digest: [u8; 32] = Sha256::digest(candidate.as_bytes()).into();
+        let mut matched: Option<usize> = None;
+        for entry in &self.virtual_keys {
+            if bool::from(entry.digest.ct_eq(&candidate_digest)) {
+                matched = Some(entry.caller_index);
+            }
+        }
+        matched
+    }
+
+    fn match_service_account(&self, email: &str) -> Option<usize> {
+        let lower = email.to_ascii_lowercase();
+        for rule in &self.sa_rules {
+            if rule.is_exact {
+                if rule.pattern == lower {
+                    return Some(rule.caller_index);
+                }
+            } else if glob_match(&rule.pattern, &lower) {
+                return Some(rule.caller_index);
+            }
+        }
+        None
+    }
+
+    async fn verify_gcp_oidc_jwt(&self, token: &str) -> Result<String, ProxyError> {
+        let header = jsonwebtoken::decode_header(token)
+            .map_err(|_| ProxyError::Unauthorized("malformed_jwt_header"))?;
+
+        // Strictly allow RS256 only (blocks alg:none and HS256 confusion attacks)
+        if header.alg != Algorithm::RS256 {
+            return Err(ProxyError::Unauthorized("disallowed_jwt_algorithm"));
+        }
+
+        let kid = header
+            .kid
+            .ok_or(ProxyError::Unauthorized("missing_jwt_kid"))?;
+
+        let decoding_key = self.get_jwk_for_kid(&kid).await?;
+
+        let audience = self
+            .oidc
+            .audience
+            .as_deref()
+            .ok_or(ProxyError::Unauthorized("oidc_not_configured"))?;
+
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_audience(&[audience]);
+        let issuers: Vec<&str> = self.oidc.issuers.iter().map(String::as_str).collect();
+        validation.set_issuer(&issuers);
+        validation.validate_exp = true;
+        validation.validate_nbf = true;
+        validation.leeway = 30;
+
+        let token_data =
+            jsonwebtoken::decode::<GoogleOidcClaims>(token, &decoding_key, &validation)
+                .map_err(|_| ProxyError::Unauthorized("jwt_verification_failed"))?;
+
+        let claims = token_data.claims;
+        if claims.email_verified != Some(true) {
+            return Err(ProxyError::Unauthorized("jwt_email_not_verified"));
+        }
+
+        let email = claims
+            .email
+            .filter(|e| !e.trim().is_empty())
+            .ok_or(ProxyError::Unauthorized("jwt_missing_email"))?;
+
+        Ok(email)
+    }
+
+    async fn get_jwk_for_kid(&self, kid: &str) -> Result<DecodingKey, ProxyError> {
+        let now = Instant::now();
+        {
+            let guard = self.jwks_cache.read().await;
+            if let Some(ref cache) = *guard {
+                if cache.expires_at > now {
+                    if let Some(key) = cache.keys.get(kid) {
+                        return Ok(key.clone());
+                    }
+                    // Rate-limit refreshes on unknown kid to prevent JWKS DoS
+                    if cache.fetched_at.elapsed() < Duration::from_secs(10) {
+                        return Err(ProxyError::Unauthorized("unknown_jwt_kid"));
+                    }
+                }
+            }
+        }
+
+        let fresh = self.fetch_jwks().await?;
+        let found = fresh.keys.get(kid).cloned();
+        {
+            let mut guard = self.jwks_cache.write().await;
+            *guard = Some(fresh);
+        }
+
+        found.ok_or(ProxyError::Unauthorized("unknown_jwt_kid"))
+    }
+
+    async fn fetch_jwks(&self) -> Result<CachedJwks, ProxyError> {
+        let req = Request::builder()
+            .method("GET")
+            .uri(&self.oidc.jwks_url)
+            .header("accept", "application/json")
+            .body(Full::new(Bytes::new()))
+            .map_err(|_| ProxyError::Unauthorized("jwks_request_build_error"))?;
+
+        let resp = tokio::time::timeout(Duration::from_secs(10), self.http_client.request(req))
+            .await
+            .map_err(|_| ProxyError::Unauthorized("jwks_fetch_timeout"))?
+            .map_err(|_| ProxyError::Unauthorized("jwks_fetch_failed"))?;
+
+        if !resp.status().is_success() {
+            return Err(ProxyError::Unauthorized("jwks_http_error"));
+        }
+
+        let max_age = resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_max_age)
+            .unwrap_or(self.oidc.jwks_cache_ttl_secs)
+            .clamp(30, 86_400);
+
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|_| ProxyError::Unauthorized("jwks_read_error"))?
+            .to_bytes();
+
+        let doc: JwksDocument = serde_json::from_slice(&body)
+            .map_err(|_| ProxyError::Unauthorized("jwks_parse_error"))?;
+
+        let mut keys = HashMap::new();
+        for jwk in doc.keys {
+            if jwk.kty == "RSA" {
+                if let (Some(kid), Some(n), Some(e)) = (jwk.kid, jwk.n, jwk.e) {
+                    if let Ok(dk) = DecodingKey::from_rsa_components(&n, &e) {
+                        keys.insert(kid, dk);
+                    }
+                }
+            }
+        }
+
+        let now = Instant::now();
+        Ok(CachedJwks {
+            keys,
+            fetched_at: now,
+            expires_at: now + Duration::from_secs(max_age),
+        })
+    }
+}
+
+fn check_caller_active(caller: &CallerConfig) -> Result<(), ProxyError> {
+    if !caller.enabled {
+        return Err(ProxyError::Forbidden("caller_disabled"));
+    }
+    if let Some(exp) = caller.expires_at {
+        if Utc::now() >= exp {
+            return Err(ProxyError::Unauthorized("caller_expired"));
+        }
+    }
+    Ok(())
+}
+
+fn looks_like_jwt(token: &str) -> bool {
+    let mut parts = token.split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(a), Some(b), Some(c), None) => !a.is_empty() && !b.is_empty() && !c.is_empty(),
+        _ => false,
+    }
+}
+
+fn parse_max_age(header: &str) -> Option<u64> {
+    for part in header.split(',') {
+        let p = part.trim();
+        if let Some(val) = p
+            .strip_prefix("max-age=")
+            .or_else(|| p.strip_prefix("MAX-AGE="))
+        {
+            if let Ok(secs) = val.trim().parse::<u64>() {
+                return Some(secs);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Deserialize)]
+struct GoogleOidcClaims {
+    email: Option<String>,
+    email_verified: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct JwksDocument {
+    keys: Vec<JwkKey>,
+}
+
+#[derive(Deserialize)]
+struct JwkKey {
+    kty: String,
+    kid: Option<String>,
+    n: Option<String>,
+    e: Option<String>,
+}
+
+/// Shareable Arc alias for `Authenticator`.
+pub type SharedAuthenticator = Arc<Authenticator>;

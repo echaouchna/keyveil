@@ -1,0 +1,38 @@
+# yaml-language-server: $schema=../schema/keyveil.schema.json
+version: "1"
+
+server:
+  listen: "0.0.0.0:8080"
+  log_format: pretty
+
+security:
+  scrub_error_responses: true
+  strip_cookies: true
+
+ui:
+  enabled: true
+  expose_topology: true
+  expose_metrics: true
+  expose_schema: true
+
+services:
+  httpbin:
+    description: "Echo upstream for local testing (verifies injected headers)"
+    upstream: "https://httpbin.org"
+    secret: "env://DEMO_UPSTREAM_TOKEN"
+    inject:
+      type: bearer
+
+callers:
+  # Demo virtual key: kvk_demo0001_demo-only-replace-me-with-keyveil-keygen
+  # Generate real keys with: keyveil keygen --name demo-user
+  - name: "demo-user"
+    virtual_key_hash: "sha256:0fde446deaad82debde79fa0a76735b673440166bc11a87c8db2b7fbbd55abf9"
+    # Single bound service = Pure Magic routing (no URL prefix required!)
+    services:
+      - service: "httpbin"
+        allow_methods: ["GET", "POST"]
+        allow_paths: ["/headers", "/get", "/post", "/anything/**"]
+    rate_limit:
+      requests_per_minute: 120
+      burst: 20

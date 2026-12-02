@@ -1,0 +1,1227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Keyveil — Secret-Blind Reverse Proxy</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --bg-elev: #121826;
+      --bg-card: #151d2e;
+      --bg-code: #0d121c;
+      --fg: #edf2f7;
+      --fg-muted: #94a3b8;
+      --border: #233048;
+      --border-strong: #334668;
+      --accent: #38bdf8;
+      --accent-2: #818cf8;
+      --accent-soft: rgba(56, 189, 248, 0.12);
+      --ok: #34d399;
+      --ok-soft: rgba(52, 211, 153, 0.14);
+      --warn: #fbbf24;
+      --warn-soft: rgba(251, 191, 36, 0.14);
+      --err: #f87171;
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+      --radius: 14px;
+      --radius-sm: 9px;
+      --font: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+    }
+
+    [data-theme="light"] {
+      --bg: #f8fafc;
+      --bg-elev: #ffffff;
+      --bg-card: #ffffff;
+      --bg-code: #0f172a;
+      --fg: #0f172a;
+      --fg-muted: #475569;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --accent: #0284c7;
+      --accent-2: #4f46e5;
+      --accent-soft: rgba(2, 132, 199, 0.10);
+      --ok: #059669;
+      --ok-soft: rgba(5, 150, 105, 0.12);
+      --warn: #d97706;
+      --warn-soft: rgba(217, 119, 6, 0.12);
+      --err: #dc2626;
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.07);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: var(--font);
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    /* Header */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      background: color-mix(in srgb, var(--bg) 82%, transparent);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1140px;
+      margin: 0 auto;
+      padding: 0.75rem 1.25rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      font-weight: 700;
+      font-size: 1.05rem;
+      letter-spacing: -0.02em;
+      color: var(--fg);
+      text-decoration: none;
+    }
+    .brand:hover { text-decoration: none; }
+    .brand-icon {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      box-shadow: 0 4px 14px rgba(56, 189, 248, 0.25);
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 1.2rem;
+      font-size: 0.88rem;
+      color: var(--fg-muted);
+    }
+    .nav-links a { color: var(--fg-muted); font-weight: 500; }
+    .nav-links a:hover { color: var(--fg); text-decoration: none; }
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      padding: 0.24rem 0.65rem;
+      border-radius: 999px;
+      font-size: 0.76rem;
+      font-weight: 600;
+      background: var(--ok-soft);
+      color: var(--ok);
+      border: 1px solid color-mix(in srgb, var(--ok) 30%, transparent);
+      white-space: nowrap;
+    }
+    .pill.neutral {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+    }
+    .pill.warn {
+      background: var(--warn-soft);
+      color: var(--warn);
+      border-color: color-mix(in srgb, var(--warn) 30%, transparent);
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.4rem;
+      padding: 0.45rem 0.85rem;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--fg);
+      font-family: var(--font);
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, transform 0.1s;
+      white-space: nowrap;
+    }
+    .btn:hover { border-color: var(--border-strong); background: var(--bg-card); text-decoration: none; }
+    .btn:active { transform: translateY(1px); }
+    .btn-primary {
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      color: #ffffff;
+      border-color: transparent;
+    }
+    .btn-primary:hover { filter: brightness(1.07); color: #ffffff; border-color: transparent; }
+
+    /* Layout */
+    .container {
+      max-width: 1140px;
+      margin: 0 auto;
+      padding: 0 1.25rem;
+    }
+    section {
+      padding: 2.75rem 0;
+    }
+    section + section {
+      border-top: 1px solid var(--border);
+    }
+    .section-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 1rem;
+      flex-wrap: wrap;
+      margin-bottom: 1.5rem;
+    }
+    .eyebrow {
+      text-transform: uppercase;
+      letter-spacing: 0.09em;
+      font-size: 0.74rem;
+      font-weight: 700;
+      color: var(--accent);
+      margin-bottom: 0.35rem;
+    }
+    h1 {
+      margin: 0 0 0.85rem;
+      font-size: clamp(2rem, 4.8vw, 3.1rem);
+      line-height: 1.1;
+      letter-spacing: -0.03em;
+    }
+    h2 {
+      margin: 0;
+      font-size: clamp(1.35rem, 2.5vw, 1.7rem);
+      letter-spacing: -0.02em;
+    }
+    h3 {
+      margin: 0 0 0.45rem;
+      font-size: 1rem;
+      letter-spacing: -0.01em;
+    }
+    .lead {
+      font-size: 1.06rem;
+      color: var(--fg-muted);
+      max-width: 680px;
+      margin: 0 0 1.5rem;
+    }
+    .muted { color: var(--fg-muted); font-size: 0.9rem; }
+
+    /* Hero */
+    .hero {
+      padding: 3.4rem 0 2.75rem;
+      background:
+        radial-gradient(600px 260px at 15% -10%, rgba(56, 189, 248, 0.14), transparent 70%),
+        radial-gradient(500px 260px at 85% 0%, rgba(129, 140, 248, 0.14), transparent 70%);
+    }
+    .gradient-text {
+      background: linear-gradient(120deg, var(--accent), var(--accent-2));
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+    .hero-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 1.75rem;
+    }
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      margin-bottom: 2.25rem;
+    }
+
+    /* Pipeline flow diagram */
+    .flow-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.35rem;
+      box-shadow: var(--shadow);
+    }
+    .flow-grid {
+      display: grid;
+      grid-template-columns: 1fr auto 1.2fr auto 1fr;
+      align-items: center;
+      gap: 0.75rem;
+    }
+    .flow-node {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 0.95rem;
+    }
+    .flow-node.highlight {
+      border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+      background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 8%, var(--bg-elev)), var(--bg-elev));
+    }
+    .flow-title {
+      font-weight: 700;
+      font-size: 0.92rem;
+      margin-bottom: 0.25rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.4rem;
+    }
+    .flow-desc {
+      font-size: 0.8rem;
+      color: var(--fg-muted);
+      margin: 0;
+    }
+    .flow-arrow {
+      font-family: var(--mono);
+      color: var(--accent);
+      font-weight: 700;
+      text-align: center;
+      font-size: 0.85rem;
+      user-select: none;
+    }
+    .flow-sub {
+      margin-top: 0.85rem;
+      padding-top: 0.85rem;
+      border-top: 1px dashed var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem 1.25rem;
+      font-size: 0.8rem;
+      color: var(--fg-muted);
+    }
+
+    /* Cards & grids */
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 0.9rem;
+      margin-bottom: 1.5rem;
+    }
+    .stat-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 1rem 1.1rem;
+    }
+    .stat-label {
+      font-size: 0.77rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--fg-muted);
+      margin-bottom: 0.3rem;
+    }
+    .stat-val {
+      font-size: 1.55rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
+    }
+    .two-col {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1.1rem;
+    }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.2rem;
+      min-width: 0;
+    }
+    .item-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.7rem;
+      margin-top: 0.8rem;
+    }
+    .item-row {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 0.75rem 0.9rem;
+      background: var(--bg-elev);
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+    }
+    .item-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+    .mono {
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      word-break: break-word;
+    }
+    .tag-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
+    .tag {
+      display: inline-block;
+      padding: 0.14rem 0.5rem;
+      border-radius: 6px;
+      font-size: 0.73rem;
+      font-weight: 600;
+      font-family: var(--mono);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .tag.ok { background: var(--ok-soft); color: var(--ok); }
+    .tag.warn { background: var(--warn-soft); color: var(--warn); }
+    .tag.dim { background: color-mix(in srgb, var(--fg-muted) 14%, transparent); color: var(--fg-muted); }
+
+    /* Config builder */
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 0.85rem;
+      margin-bottom: 1.1rem;
+    }
+    .field label {
+      display: block;
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--fg-muted);
+      margin-bottom: 0.3rem;
+    }
+    .field select {
+      width: 100%;
+      padding: 0.55rem 0.7rem;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--fg);
+      font-family: var(--font);
+      font-size: 0.86rem;
+    }
+    .code-wrap {
+      position: relative;
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+    }
+    .code-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0.5rem 0.85rem;
+      border-bottom: 1px solid #1e293b;
+      background: #111827;
+      color: #94a3b8;
+      font-family: var(--mono);
+      font-size: 0.76rem;
+    }
+    pre {
+      margin: 0;
+      padding: 0.95rem 1rem;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.81rem;
+      line-height: 1.55;
+      color: #e2e8f0;
+      max-width: 100%;
+    }
+    .copy-btn {
+      background: #1e293b;
+      color: #e2e8f0;
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 0.22rem 0.55rem;
+      font-size: 0.74rem;
+      font-family: var(--font);
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: #334155; }
+
+    /* Security grid */
+    .feature-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 0.95rem;
+    }
+    .feature-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 1.05rem;
+    }
+    .feature-card p {
+      margin: 0;
+      font-size: 0.86rem;
+      color: var(--fg-muted);
+    }
+
+    /* Tabs */
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      margin-bottom: 0.95rem;
+    }
+    .tab {
+      padding: 0.42rem 0.85rem;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--fg-muted);
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+    }
+
+    /* Endpoints strip */
+    .endpoint-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-top: 1rem;
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 2rem 0 2.5rem;
+      color: var(--fg-muted);
+      font-size: 0.84rem;
+    }
+    .footer-inner {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+    }
+
+    @media (max-width: 860px) {
+      .nav-links { display: none; }
+      .flow-grid { grid-template-columns: 1fr; }
+      .flow-arrow { transform: rotate(90deg); padding: 0.1rem 0; }
+      .two-col { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top">
+        <span class="brand-icon" aria-hidden="true">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L4 5v6c0 5.5 3.4 10.4 8 11.9 4.6-1.5 8-6.4 8-11.9V5l-8-3z"/>
+            <circle cx="12" cy="11" r="2.2"/>
+            <path d="M12 13.2V16"/>
+          </svg>
+        </span>
+        <span>Keyveil</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#console">Live Console</a>
+        <a href="#builder">Config Builder</a>
+        <a href="#security">Security</a>
+        <a href="#deploy">Deploy</a>
+        <a href="#schema">Schema</a>
+      </nav>
+
+      <div class="topbar-actions">
+        <span id="status-pill" class="pill"><span class="dot"></span><span id="status-text">Connecting...</span></span>
+        <button id="theme-toggle" class="btn" type="button" aria-label="Toggle color theme">Theme</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container">
+        <div class="hero-badges">
+          <span class="pill neutral">Pure Rust · Single Binary</span>
+          <span class="pill neutral">Zero External Database</span>
+          <span class="pill neutral">Virtual Keys + GCP SA OIDC</span>
+          <span class="pill neutral">Secret Manager Native</span>
+        </div>
+
+        <h1>Hide the real secrets.<br><span class="gradient-text">Grant virtual access to anything.</span></h1>
+        <p class="lead">
+          Keyveil is a single-purpose, secret-blind HTTP reverse proxy. Callers authenticate with scoped virtual keys
+          or native cloud service account tokens; Keyveil magically resolves their backend, fetches the real secret
+          from Secret Manager into zeroized RAM, enforces method/path policy, and injects it upstream.
+        </p>
+
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="#builder">Build a Config</a>
+          <a class="btn" href="#console">Inspect Live Proxy</a>
+          <a class="btn" href="/_keyveil/schema.json" id="schema-link">JSON Schema</a>
+        </div>
+
+        <div class="flow-card">
+          <div class="flow-grid">
+            <div class="flow-node">
+              <div class="flow-title">1. Caller <span class="tag dim">Untrusted</span></div>
+              <p class="flow-desc">Sends a virtual key (<span class="mono">kvk_...</span>) or a GCP Service Account OIDC JWT. Never holds real credentials.</p>
+            </div>
+            <div class="flow-arrow" aria-hidden="true">-&gt;</div>
+            <div class="flow-node highlight">
+              <div class="flow-title">2. Keyveil <span class="tag ok">Secret-Blind</span></div>
+              <p class="flow-desc">Constant-time auth · Magic service &amp; secret lookup · Path traversal &amp; method guard · Zeroized TTL cache · Strips caller key.</p>
+            </div>
+            <div class="flow-arrow" aria-hidden="true">-&gt;</div>
+            <div class="flow-node">
+              <div class="flow-title">3. Upstream <span class="tag">Allowlisted</span></div>
+              <p class="flow-desc">Receives real credential (Bearer, Header, Basic, or Query) directly over pure-Rust TLS. Streaming responses pass through zero-copy.</p>
+            </div>
+          </div>
+          <div class="flow-sub">
+            <span>Secret sources: <strong>GCP Secret Manager</strong> · <strong>env://</strong> · <strong>file://</strong></span>
+            <span>Runs anywhere: <strong>Local</strong> · <strong>Docker scratch</strong> · <strong>Cloud Run</strong> · <strong>Kubernetes</strong></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="console">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="eyebrow">Live Telemetry</div>
+            <h2>Runtime Console</h2>
+          </div>
+          <div style="display:flex;gap:0.5rem;flex-wrap:wrap">
+            <button id="refresh-btn" class="btn" type="button">Refresh</button>
+            <a class="btn" href="/_keyveil/metrics">Prometheus Metrics</a>
+            <a class="btn" href="/_keyveil/healthz">Healthz</a>
+          </div>
+        </div>
+
+        <p id="console-note" class="muted" style="margin-top:-0.6rem;margin-bottom:1.1rem">
+          Zero secrets, secret URIs, virtual key hashes, or service account emails are ever exposed on this page.
+        </p>
+
+        <div class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-label">Requests Proxied</div>
+            <div class="stat-val" id="stat-requests">—</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Secret Cache Hit Rate</div>
+            <div class="stat-val" id="stat-cache">—</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Auth Rejections</div>
+            <div class="stat-val" id="stat-auth">—</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Scrubbed Errors</div>
+            <div class="stat-val" id="stat-scrub">—</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Uptime</div>
+            <div class="stat-val" id="stat-uptime">—</div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <h3>Configured Services (<span id="svc-count">0</span>)</h3>
+            <p class="muted" style="margin:0">Allowlisted upstreams &amp; credential injection modes.</p>
+            <div id="services-list" class="item-list"></div>
+          </div>
+
+          <div class="card">
+            <h3>Authorized Callers (<span id="caller-count">0</span>)</h3>
+            <p class="muted" style="margin:0">Virtual key &amp; GCP Service Account bindings.</p>
+            <div id="callers-list" class="item-list"></div>
+          </div>
+        </div>
+
+        <div class="endpoint-strip">
+          <a class="btn" href="/_keyveil/healthz">GET /_keyveil/healthz</a>
+          <a class="btn" href="/_keyveil/readyz">GET /_keyveil/readyz</a>
+          <a class="btn" href="/_keyveil/info">GET /_keyveil/info</a>
+          <a class="btn" href="/_keyveil/metrics">GET /_keyveil/metrics</a>
+          <a class="btn" href="/_keyveil/schema.json">GET /_keyveil/schema.json</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="builder">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="eyebrow">Interactive Quickstart</div>
+            <h2>Config &amp; Command Builder</h2>
+          </div>
+        </div>
+
+        <div class="controls">
+          <div class="field">
+            <label for="opt-preset">Target Upstream</label>
+            <select id="opt-preset">
+              <option value="openai">OpenAI API (Bearer)</option>
+              <option value="msgraph">Microsoft Graph / SharePoint (OAuth2)</option>
+              <option value="salesforce">Salesforce REST API (OAuth2)</option>
+              <option value="sap">SAP S/4HANA OData (OAuth2 Basic)</option>
+              <option value="gitlab">GitLab API (PRIVATE-TOKEN)</option>
+              <option value="anthropic">Anthropic API (x-api-key + header)</option>
+              <option value="custom">Internal REST / Oracle ORDS (Basic Auth)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="opt-secret">Secret Source</label>
+            <select id="opt-secret">
+              <option value="gcp">GCP Secret Manager (gcp://)</option>
+              <option value="env">Environment Variable (env://)</option>
+              <option value="file">Mounted Secret File (file://)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="opt-auth">Caller Identity</label>
+            <select id="opt-auth">
+              <option value="vk">Virtual Key (Pure Magic)</option>
+              <option value="oidc">GCP Service Account OIDC</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="opt-policy">Access Policy</label>
+            <select id="opt-policy">
+              <option value="scoped">Scoped (Recommended)</option>
+              <option value="readonly">Read-Only (GET/HEAD)</option>
+              <option value="full">Unrestricted</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="code-wrap">
+            <div class="code-bar">
+              <span>keyveil.yaml</span>
+              <button class="copy-btn" type="button" data-copy="gen-yaml">Copy YAML</button>
+            </div>
+            <pre id="gen-yaml"></pre>
+          </div>
+
+          <div class="code-wrap">
+            <div class="code-bar">
+              <span>CLI &amp; Caller Example</span>
+              <button class="copy-btn" type="button" data-copy="gen-cli">Copy Commands</button>
+            </div>
+            <pre id="gen-cli"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="security">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="eyebrow">Defense in Depth</div>
+            <h2>Bulletproof by Design</h2>
+          </div>
+        </div>
+
+        <div class="feature-grid">
+          <div class="feature-card">
+            <h3>Zeroized Secret Memory</h3>
+            <p>Fetched secrets live inside <code>Zeroizing&lt;String&gt;</code> with single-flight caching and automatic RAM wiping on drop. Custom <code>Debug</code> impls prevent accidental log leaks.</p>
+          </div>
+          <div class="feature-card">
+            <h3>Constant-Time Key Checks</h3>
+            <p>Only SHA-256 hashes of 256-bit random virtual keys are stored. Verification uses <code>subtle::ConstantTimeEq</code> across all keys with zero timing oracle.</p>
+          </div>
+          <div class="feature-card">
+            <h3>Strict GCP OIDC RS256</h3>
+            <p>Verifies Google OIDC tokens locally against cached JWKS with strict <code>RS256</code>-only enforcement, <code>iss</code>/<code>aud</code>/<code>email_verified</code> checks, and rate-limited <code>kid</code> rotation.</p>
+          </div>
+          <div class="feature-card">
+            <h3>Error-Body Secret Scrubbing</h3>
+            <p>If an upstream echoes the injected token in a <code>4xx</code>/<code>5xx</code> error (raw, URL-encoded, or Basic-encoded), Keyveil redacts it before returning the response.</p>
+          </div>
+          <div class="feature-card">
+            <h3>Anti-SSRF &amp; Path Hardening</h3>
+            <p>Strictly allowlisted upstream URLs, canonical <code>Host</code> rewrite, no auto-redirect following (<code>3xx</code> never leaks secrets), and rejection of <code>..</code>, <code>%2e</code>, <code>%00</code>, and <code>\</code> traversal.</p>
+          </div>
+          <div class="feature-card">
+            <h3>Zero-Downtime 401 Rotation</h3>
+            <p>When an upstream returns <code>401</code> after a secret rotation, Keyveil invalidates the stale cache entry (cooldown-guarded) and transparently retries with the fresh secret.</p>
+          </div>
+          <div class="feature-card">
+            <h3>Scoped Per-Caller Overrides</h3>
+            <p>Bind Alice and Bob to the same upstream URL with different Secret Manager keys, distinct method/path allowlists, expiry timestamps, and token-bucket rate limits.</p>
+          </div>
+          <div class="feature-card">
+            <h3>Zero-Dep Static Runtime</h3>
+            <p>Pure Rust + <code>rustls</code> (zero OpenSSL, zero Postgres, zero Redis). Ships in a <code>FROM scratch</code> container and hot-reloads cleanly on <code>SIGHUP</code>.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="deploy">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="eyebrow">Run Anywhere</div>
+            <h2>Deploy in 60 Seconds</h2>
+          </div>
+        </div>
+
+        <div class="tabs" role="tablist">
+          <button class="tab active" type="button" data-tab="local">Local Binary</button>
+          <button class="tab" type="button" data-tab="docker">Docker</button>
+          <button class="tab" type="button" data-tab="cloudrun">Google Cloud Run</button>
+          <button class="tab" type="button" data-tab="k8s">Kubernetes / GKE</button>
+        </div>
+
+        <div class="code-wrap">
+          <div class="code-bar">
+            <span id="deploy-title">Local quickstart</span>
+            <button class="copy-btn" type="button" data-copy="deploy-code">Copy</button>
+          </div>
+          <pre id="deploy-code"></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="schema">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="eyebrow">IDE Autocomplete &amp; CI Validation</div>
+            <h2>Configuration JSON Schema</h2>
+          </div>
+          <div style="display:flex;gap:0.5rem;flex-wrap:wrap">
+            <button id="toggle-schema-btn" class="btn" type="button">Load Schema Preview</button>
+            <a class="btn btn-primary" href="/_keyveil/schema.json" download="keyveil.schema.json">Download Schema</a>
+          </div>
+        </div>
+
+        <p class="muted" style="margin-top:-0.5rem;margin-bottom:1rem">
+          Add <span class="mono"># yaml-language-server: $schema=./schema/keyveil.schema.json</span> at the top of your
+          <span class="mono">keyveil.yaml</span> for instant autocomplete and inline docs in VS Code, JetBrains, and Neovim.
+        </p>
+
+        <div id="schema-box" class="code-wrap" style="display:none">
+          <div class="code-bar">
+            <span>schema/keyveil.schema.json</span>
+            <button class="copy-btn" type="button" data-copy="schema-pre">Copy JSON</button>
+          </div>
+          <pre id="schema-pre" style="max-height:420px;overflow:auto"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div><strong>Keyveil</strong> · Open-source secret-blind reverse proxy (MIT License)</div>
+      <div id="footer-ver" class="mono">keyveil</div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      // Theme handling
+      const root = document.documentElement;
+      const savedTheme = localStorage.getItem("keyveil-theme");
+      const prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+      function applyTheme(t) {
+        root.setAttribute("data-theme", t);
+        document.getElementById("theme-toggle").textContent = t === "light" ? "Dark" : "Light";
+      }
+      applyTheme(savedTheme || (prefersLight ? "light" : "dark"));
+      document.getElementById("theme-toggle").addEventListener("click", () => {
+        const next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
+        localStorage.setItem("keyveil-theme", next);
+        applyTheme(next);
+      });
+
+      // Copy buttons
+      document.querySelectorAll("[data-copy]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const target = document.getElementById(btn.getAttribute("data-copy"));
+          if (!target) return;
+          try {
+            await navigator.clipboard.writeText(target.textContent || "");
+            const old = btn.textContent;
+            btn.textContent = "Copied!";
+            setTimeout(() => { btn.textContent = old; }, 1400);
+          } catch (_) {}
+        });
+      });
+
+      // Escape helper for safe DOM rendering
+      function esc(str) {
+        return String(str).replace(/[&<>"']/g, (c) => ({
+          "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+        }[c]));
+      }
+
+      function fmtUptime(s) {
+        if (s < 60) return s + "s";
+        if (s < 3600) return Math.floor(s / 60) + "m " + (s % 60) + "s";
+        const h = Math.floor(s / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        return h + "h " + m + "m";
+      }
+
+      function renderInfo(data, isPreview) {
+        const pill = document.getElementById("status-pill");
+        const statusText = document.getElementById("status-text");
+        if (isPreview) {
+          pill.className = "pill warn";
+          statusText.textContent = "Static Preview · v" + data.version;
+          document.getElementById("console-note").textContent =
+            "Showing sample preview data (start `keyveil serve` to inspect your live instance).";
+        } else {
+          pill.className = "pill";
+          statusText.textContent = "Healthy · v" + data.version;
+        }
+        document.getElementById("footer-ver").textContent = "keyveil v" + data.version;
+
+        const m = data.metrics || {};
+        const hits = m.secret_cache_hits || 0;
+        const misses = m.secret_cache_misses || 0;
+        const hitRate = (hits + misses) > 0 ? Math.round((hits / (hits + misses)) * 100) + "%" : "—";
+
+        document.getElementById("stat-requests").textContent = String(m.requests_total ?? 0);
+        document.getElementById("stat-cache").textContent = hitRate;
+        document.getElementById("stat-auth").textContent = String(m.auth_failures_total ?? 0);
+        document.getElementById("stat-scrub").textContent = String(m.scrubbed_responses_total ?? 0);
+        document.getElementById("stat-uptime").textContent = fmtUptime(m.uptime_secs ?? 0);
+
+        const svcs = data.services || [];
+        document.getElementById("svc-count").textContent = String(svcs.length);
+        const svcList = document.getElementById("services-list");
+        if (!svcs.length) {
+          svcList.innerHTML = '<div class="muted">No services configured yet.</div>';
+        } else {
+          svcList.innerHTML = svcs.map((s) => {
+            const routes = [];
+            if (s.path_prefix) routes.push("prefix " + s.path_prefix);
+            if (s.hosts && s.hosts.length) routes.push("host " + s.hosts.join(", "));
+            if (!routes.length) routes.push("/s/" + s.name + " or pure-magic");
+            return '<div class="item-row">' +
+              '<div class="item-top"><strong>' + esc(s.name) + '</strong><span class="mono muted">' + esc(s.upstream_host) + '</span></div>' +
+              (s.description ? '<div class="muted" style="font-size:0.82rem">' + esc(s.description) + '</div>' : '') +
+              '<div class="tag-row">' +
+                '<span class="tag ok">' + esc(s.secret_provider) + '</span>' +
+                '<span class="tag">inject:' + esc(s.inject_type) + '</span>' +
+                '<span class="tag dim">' + esc(routes.join(" · ")) + '</span>' +
+              '</div></div>';
+          }).join("");
+        }
+
+        const callers = data.callers || [];
+        document.getElementById("caller-count").textContent = String(callers.length);
+        const callerList = document.getElementById("callers-list");
+        if (!callers.length) {
+          callerList.innerHTML = '<div class="muted">No callers configured yet.</div>';
+        } else {
+          callerList.innerHTML = callers.map((c) => {
+            return '<div class="item-row">' +
+              '<div class="item-top"><strong>' + esc(c.name) + '</strong>' +
+                '<span class="tag ' + (c.enabled ? 'ok' : 'warn') + '">' + (c.enabled ? 'enabled' : 'disabled') + '</span>' +
+              '</div>' +
+              '<div class="tag-row">' +
+                (c.auth_modes || []).map((a) => '<span class="tag">' + esc(a) + '</span>').join("") +
+                (c.pure_magic_routing ? '<span class="tag ok">pure-magic</span>' : '') +
+                (c.has_rate_limit ? '<span class="tag dim">rate-limited</span>' : '') +
+                (c.has_expiry ? '<span class="tag warn">expiring</span>' : '') +
+              '</div>' +
+              '<div class="muted mono" style="font-size:0.78rem">services: ' + esc((c.bound_services || []).join(", ")) + '</div>' +
+            '</div>';
+          }).join("");
+        }
+      }
+
+      const demoInfo = {
+        version: "0.1.0",
+        metrics: { uptime_secs: 3720, requests_total: 1428, auth_failures_total: 3, scrubbed_responses_total: 1, secret_cache_hits: 1419, secret_cache_misses: 9 },
+        services: [
+          { name: "openai", description: "LLM inference gateway", upstream_host: "https://api.openai.com", inject_type: "bearer", secret_provider: "gcp_secret_manager", path_prefix: "/openai", hosts: [] },
+          { name: "gitlab", description: "Read-only GitLab API", upstream_host: "https://gitlab.com", inject_type: "header", secret_provider: "gcp_secret_manager", path_prefix: "/gitlab", hosts: [] }
+        ],
+        callers: [
+          { name: "coding-agent", enabled: true, auth_modes: ["virtual_key"], bound_services: ["openai"], pure_magic_routing: true, has_rate_limit: true, has_expiry: false },
+          { name: "ci-bot-sa", enabled: true, auth_modes: ["gcp_oidc"], bound_services: ["gitlab"], pure_magic_routing: true, has_rate_limit: false, has_expiry: false }
+        ]
+      };
+
+      async function loadInfo() {
+        if (window.location.protocol === "file:") {
+          renderInfo(demoInfo, true);
+          return;
+        }
+        try {
+          const res = await fetch("/_keyveil/info", { cache: "no-store" });
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          const data = await res.json();
+          renderInfo(data, false);
+        } catch (_) {
+          renderInfo(demoInfo, true);
+        }
+      }
+      document.getElementById("refresh-btn").addEventListener("click", loadInfo);
+      loadInfo();
+
+      // Interactive Config Builder
+      const presets = {
+        openai: {
+          name: "openai",
+          upstream: "https://api.openai.com",
+          secretName: "openai-api-key",
+          envName: "OPENAI_API_KEY",
+          inject: "      type: bearer",
+          staticHeaders: "",
+          scopedMethods: '["GET", "POST"]',
+          scopedPaths: '["/v1/models", "/v1/chat/completions"]',
+          samplePath: "/v1/models"
+        },
+        msgraph: {
+          name: "msgraph",
+          upstream: "https://graph.microsoft.com",
+          secretName: "entra-app-client-secret",
+          envName: "AZURE_CLIENT_SECRET",
+          inject: '      type: oauth2_client_credentials\n      token_url: "https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/token"\n      client_id: "<app-client-id>"\n      scope: "https://graph.microsoft.com/.default"',
+          staticHeaders: "",
+          scopedMethods: '["GET"]',
+          scopedPaths: '["/v1.0/sites/**", "/v1.0/users/**"]',
+          samplePath: "/v1.0/sites?search=*"
+        },
+        salesforce: {
+          name: "salesforce",
+          upstream: "https://my-org.my.salesforce.com",
+          secretName: "sf-connected-app-secret",
+          envName: "SF_CLIENT_SECRET",
+          inject: '      type: oauth2_client_credentials\n      token_url: "https://my-org.my.salesforce.com/services/oauth2/token"\n      client_id: "<connected-app-key>"',
+          staticHeaders: "",
+          scopedMethods: '["GET"]',
+          scopedPaths: '["/services/data/v61.0/query**"]',
+          samplePath: "/services/data/v61.0/sobjects"
+        },
+        sap: {
+          name: "sap-odata",
+          upstream: "https://my-tenant.s4hana.cloud.sap",
+          secretName: "sap-oauth-client-secret",
+          envName: "SAP_CLIENT_SECRET",
+          inject: '      type: oauth2_client_credentials\n      token_url: "https://my-tenant.authentication.eu10.hana.ondemand.com/oauth/token"\n      client_id: "<sap-client-id>"\n      auth_method: basic',
+          staticHeaders: '    static_headers:\n      Accept: "application/json"\n',
+          scopedMethods: '["GET"]',
+          scopedPaths: '["/sap/opu/odata/**"]',
+          samplePath: "/sap/opu/odata/sap/API_BUSINESS_PARTNER/A_BusinessPartner"
+        },
+        gitlab: {
+          name: "gitlab",
+          upstream: "https://gitlab.com",
+          secretName: "gitlab-pat",
+          envName: "GITLAB_TOKEN",
+          inject: '      type: header\n      name: "PRIVATE-TOKEN"',
+          staticHeaders: "",
+          scopedMethods: '["GET"]',
+          scopedPaths: '["/api/v4/projects/**"]',
+          samplePath: "/api/v4/projects"
+        },
+        anthropic: {
+          name: "anthropic",
+          upstream: "https://api.anthropic.com",
+          secretName: "anthropic-api-key",
+          envName: "ANTHROPIC_API_KEY",
+          inject: '      type: header\n      name: "x-api-key"',
+          staticHeaders: '    static_headers:\n      anthropic-version: "2023-06-01"\n',
+          scopedMethods: '["POST"]',
+          scopedPaths: '["/v1/messages"]',
+          samplePath: "/v1/messages"
+        },
+        stripe: {
+          name: "stripe",
+          upstream: "https://api.stripe.com",
+          secretName: "stripe-live-key",
+          envName: "STRIPE_SECRET_KEY",
+          inject: "      type: bearer",
+          staticHeaders: "",
+          scopedMethods: '["GET"]',
+          scopedPaths: '["/v1/customers/**", "/v1/invoices/**"]',
+          samplePath: "/v1/customers"
+        },
+        custom: {
+          name: "internal-api",
+          upstream: "https://api.internal.example.com",
+          secretName: "internal-basic-pass",
+          envName: "INTERNAL_API_PASS",
+          inject: '      type: basic\n      username: "service-bot"',
+          staticHeaders: "",
+          scopedMethods: '["GET", "POST"]',
+          scopedPaths: '["/api/**"]',
+          samplePath: "/api/status"
+        }
+      };
+
+      function updateBuilder() {
+        const p = presets[document.getElementById("opt-preset").value];
+        const sec = document.getElementById("opt-secret").value;
+        const auth = document.getElementById("opt-auth").value;
+        const pol = document.getElementById("opt-policy").value;
+
+        const secretUri = sec === "gcp"
+          ? "gcp://" + p.secretName
+          : sec === "env"
+          ? "env://" + p.envName
+          : "file:///run/secrets/" + p.secretName;
+
+        const oidcBlock = auth === "oidc"
+          ? 'oidc:\n  audience: "https://keyveil.example.com"\n\n'
+          : "";
+
+        const gcpBlock = sec === "gcp"
+          ? 'secrets:\n  cache_ttl_secs: 300\n  gcp:\n    default_project: "my-gcp-project"\n\n'
+          : "";
+
+        const callerIdent = auth === "oidc"
+          ? '    gcp_service_account: "agent@my-gcp-project.iam.gserviceaccount.com"'
+          : '    virtual_key_hash: "sha256:<output-from-keyveil-keygen>"';
+
+        let policyBlock = "";
+        if (pol === "scoped") {
+          policyBlock = "        allow_methods: " + p.scopedMethods + "\n        allow_paths: " + p.scopedPaths + "\n";
+        } else if (pol === "readonly") {
+          policyBlock = '        allow_methods: ["GET", "HEAD"]\n';
+        }
+
+        const yaml =
+          "# yaml-language-server: $schema=./schema/keyveil.schema.json\n" +
+          'version: "1"\n\n' +
+          oidcBlock +
+          gcpBlock +
+          "services:\n" +
+          "  " + p.name + ":\n" +
+          '    upstream: "' + p.upstream + '"\n' +
+          '    secret: "' + secretUri + '"\n' +
+          "    inject:\n" + p.inject + "\n" +
+          p.staticHeaders + "\n" +
+          "callers:\n" +
+          '  - name: "app-caller"\n' +
+          callerIdent + "\n" +
+          "    # Single service binding = Pure Magic routing (no URL prefix needed!)\n" +
+          "    services:\n" +
+          '      - service: "' + p.name + '"\n' +
+          policyBlock +
+          "    rate_limit:\n" +
+          "      requests_per_minute: 120\n" +
+          "      burst: 20\n";
+
+        const cli = auth === "vk"
+          ? "# 1. Generate a virtual key + SHA-256 hash\n" +
+            "keyveil keygen --name app-caller\n\n" +
+            "# 2. Validate config & secret provider access\n" +
+            "keyveil check -c keyveil.yaml --test-secrets\n\n" +
+            "# 3. Start Keyveil\n" +
+            "keyveil serve -c keyveil.yaml\n\n" +
+            "# 4. Call the upstream through Keyveil using ONLY the virtual key\n" +
+            'curl -H "Authorization: Bearer kvk_..." \\\n' +
+            "  http://localhost:8080" + p.samplePath
+          : "# 1. Validate config & Secret Manager access\n" +
+            "keyveil check -c keyveil.yaml --test-secrets\n\n" +
+            "# 2. Start Keyveil (on Cloud Run, PORT & Metadata Server work automatically)\n" +
+            "keyveil serve -c keyveil.yaml\n\n" +
+            "# 3. Caller fetches a Google OIDC identity token & calls Keyveil\n" +
+            'ID_TOKEN=$(gcloud auth print-identity-token --audiences="https://keyveil.example.com")\n' +
+            'curl -H "Authorization: Bearer $ID_TOKEN" \\\n' +
+            "  https://keyveil.example.com" + p.samplePath;
+
+        document.getElementById("gen-yaml").textContent = yaml;
+        document.getElementById("gen-cli").textContent = cli;
+      }
+
+      ["opt-preset", "opt-secret", "opt-auth", "opt-policy"].forEach((id) => {
+        document.getElementById(id).addEventListener("change", updateBuilder);
+      });
+      updateBuilder();
+
+      // Deploy tabs
+      const deploySnippets = {
+        local: {
+          title: "Local binary (macOS / Linux)",
+          code: "# Scaffold starter config + virtual key\nkeyveil init -o keyveil.yaml\n\n# Validate configuration\nkeyveil check -c keyveil.yaml\n\n# Run locally\nkeyveil serve -c keyveil.yaml --listen 127.0.0.1:8080"
+        },
+        docker: {
+          title: "Docker (multi-stage FROM scratch image, ~12 MB)",
+          code: "docker build -t keyveil:latest .\n\ndocker run --rm -p 8080:8080 \\\n  -v \"$PWD/keyveil.yaml:/etc/keyveil/keyveil.yaml:ro\" \\\n  -e KEYVEIL_CONFIG=/etc/keyveil/keyveil.yaml \\\n  keyveil:latest"
+        },
+        cloudrun: {
+          title: "Google Cloud Run (native Metadata Server + Secret Manager)",
+          code: "# Keyveil automatically reads PORT and fetches Secret Manager tokens\n# from the Cloud Run Service Account (zero JSON keys needed!).\ngcloud run deploy keyveil \\\n  --image gcr.io/MY_PROJECT/keyveil:latest \\\n  --region europe-west1 \\\n  --service-account keyveil-runtime@MY_PROJECT.iam.gserviceaccount.com \\\n  --set-secrets /etc/keyveil/keyveil.yaml=keyveil-config:latest \\\n  --set-env-vars KEYVEIL_CONFIG=/etc/keyveil/keyveil.yaml"
+        },
+        k8s: {
+          title: "Kubernetes / GKE (Workload Identity + graceful drain)",
+          code: "kubectl apply -f deploy/kubernetes/deployment.yaml\nkubectl apply -f deploy/kubernetes/service.yaml\n\n# Liveness:  GET /_keyveil/healthz\n# Readiness: GET /_keyveil/readyz\n# Metrics:   GET /_keyveil/metrics"
+        }
+      };
+
+      function showDeploy(key) {
+        const d = deploySnippets[key];
+        document.getElementById("deploy-title").textContent = d.title;
+        document.getElementById("deploy-code").textContent = d.code;
+        document.querySelectorAll(".tab").forEach((t) => {
+          t.classList.toggle("active", t.getAttribute("data-tab") === key);
+        });
+      }
+      document.querySelectorAll(".tab").forEach((t) => {
+        t.addEventListener("click", () => showDeploy(t.getAttribute("data-tab")));
+      });
+      showDeploy("local");
+
+      // Schema loader
+      let schemaLoaded = false;
+      const schemaBtn = document.getElementById("toggle-schema-btn");
+      const schemaBox = document.getElementById("schema-box");
+      const schemaPre = document.getElementById("schema-pre");
+      schemaBtn.addEventListener("click", async () => {
+        if (schemaBox.style.display === "block") {
+          schemaBox.style.display = "none";
+          schemaBtn.textContent = "Show Schema Preview";
+          return;
+        }
+        schemaBox.style.display = "block";
+        schemaBtn.textContent = "Hide Schema Preview";
+        if (!schemaLoaded) {
+          schemaPre.textContent = "Loading /_keyveil/schema.json ...";
+          try {
+            const res = await fetch("/_keyveil/schema.json");
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            schemaPre.textContent = await res.text();
+            schemaLoaded = true;
+          } catch (_) {
+            schemaPre.textContent = "Run `keyveil serve` to browse the live schema here, or run `keyveil schema` in your terminal.";
+          }
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,74 @@
+[package]
+name = "keyveil"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Secret-blind credential-injecting reverse proxy: hide real secrets behind virtual keys and cloud service accounts"
+license = "MIT"
+repository = "https://github.com/echaouchna/keyveil"
+readme = "README.md"
+keywords = ["proxy", "reverse-proxy", "secrets", "security", "gcp"]
+categories = ["network-programming", "web-programming::http-server", "authentication"]
+
+[dependencies]
+# Async runtime
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "fs", "sync"] }
+
+# HTTP server & client (pure Rust, HTTP/1.1 + HTTP/2, streaming)
+hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful", "client-legacy", "http1", "http2"] }
+http-body-util = "0.1"
+http = "1"
+bytes = "1"
+futures-util = "0.3"
+
+# Pure-Rust TLS (zero OpenSSL dependency -> runs in FROM scratch)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12", "webpki-tokio", "webpki-roots"] }
+
+# Config & JSON Schema generation
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+schemars = { version = "0.8", features = ["chrono"] }
+
+# CLI
+clap = { version = "4", features = ["derive", "env"] }
+
+# Observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+
+# Cryptography & secret hygiene
+sha2 = "0.10"
+subtle = "2"
+base64 = "0.22"
+hex = "0.4"
+rand = "0.8"
+jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
+zeroize = { version = "1", features = ["derive"] }
+
+# Utilities
+thiserror = "2"
+url = "2"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+async-trait = "0.1"
+
+[dev-dependencies]
+rsa = { version = "0.9", features = ["sha2"] }
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
