@@ -278,8 +278,7 @@ impl AdminController {
                             "Method not allowed",
                         ),
                     }
-                } else if let Some(raw_caller) = path.strip_prefix("/_keyveil/admin/api/callers/")
-                {
+                } else if let Some(raw_caller) = path.strip_prefix("/_keyveil/admin/api/callers/") {
                     let Some(sess) = self.require_session(req.headers(), true).await else {
                         return admin_error(
                             StatusCode::UNAUTHORIZED,

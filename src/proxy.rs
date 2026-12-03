@@ -479,7 +479,10 @@ async fn proxy_request(
 
         // Compressed (gzip/br/deflate) error bodies cannot be reliably scanned without full
         // decompression -> return safe sanitized JSON to prevent compressed secret leakage.
-        if resp_parts.headers.contains_key(http::header::CONTENT_ENCODING) {
+        if resp_parts
+            .headers
+            .contains_key(http::header::CONTENT_ENCODING)
+        {
             warn!(
                 caller = %auth_caller.name,
                 service = %route.service_name,

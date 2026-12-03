@@ -207,10 +207,9 @@ mod imp {
             let encryptor = self.get_encryptor().await?;
 
             // Transaction + advisory lock keyed on secret name prevents PK collisions across replicas
-            client
-                .batch_execute("BEGIN")
-                .await
-                .map_err(|e| KeyveilError::SecretProvider(format!("PostgreSQL BEGIN failed: {e}")))?;
+            client.batch_execute("BEGIN").await.map_err(|e| {
+                KeyveilError::SecretProvider(format!("PostgreSQL BEGIN failed: {e}"))
+            })?;
 
             let res: Result<i32, KeyveilError> = async {
                 client
