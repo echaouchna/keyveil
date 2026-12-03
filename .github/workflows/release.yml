@@ -61,24 +61,24 @@ jobs:
             features: "postgres"
             suffix: "-postgres"
             docker_arch: arm64
-          # macOS Apple Silicon
-          - os: macos-14
+          # macOS Apple Silicon (macos-latest tracks active GitHub ARM64 runner)
+          - os: macos-latest
             target: aarch64-apple-darwin
             features: ""
             suffix: ""
             docker_arch: ""
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             features: "postgres"
             suffix: "-postgres"
             docker_arch: ""
-          # macOS Intel (cross-compiled with universal Apple SDK on macos-14)
-          - os: macos-14
+          # macOS Intel (cross-compiled with universal Apple SDK on macos-latest)
+          - os: macos-latest
             target: x86_64-apple-darwin
             features: ""
             suffix: ""
             docker_arch: ""
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             features: "postgres"
             suffix: "-postgres"
