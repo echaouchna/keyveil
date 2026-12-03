@@ -49,7 +49,7 @@ flowchart LR
     end
 
     subgraph Secrets["Zeroized Single-Flight Cache"]
-        SM[("GCP Secret Manager<br/>env:// · file://")]:::secret
+        SM[("GCP Secret Manager<br/>pg:// · env:// · file://")]:::secret
         OA["OAuth2 Token Exchange<br/>client_credentials"]:::oauth
         SM --> OA
     end
@@ -116,38 +116,44 @@ Disabled by default (`admin.enabled: false`). When opted in, Keyveil serves a ha
   'theme': 'base',
   'themeVariables': {
     'primaryColor': '#0284c7',
-    'primaryTextColor': '#ffffff',
-    'primaryBorderColor': '#38bdf8',
-    'lineColor': '#38bdf8',
+    'primaryTextColor': '#0f172a',
+    'primaryBorderColor': '#0284c7',
+    'lineColor': '#0284c7',
     'secondaryColor': '#4f46e5',
-    'tertiaryColor': '#0f172a',
+    'tertiaryColor': '#f8fafc',
     'actorBkg': '#4f46e5',
-    'actorBorder': '#818cf8',
+    'actorBorder': '#3730a3',
     'actorTextColor': '#ffffff',
     'actorLineColor': '#64748b',
-    'signalColor': '#38bdf8',
+    'signalColor': '#0369a1',
+    'signalTextColor': '#0f172a',
+    'labelBoxBkgColor': '#4f46e5',
+    'labelBoxBorderColor': '#3730a3',
+    'labelTextColor': '#ffffff',
+    'loopTextColor': '#1e1b4b',
     'noteBkgColor': '#0f766e',
     'noteTextColor': '#ffffff',
-    'noteBorderColor': '#2dd4bf',
+    'noteBorderColor': '#0d9488',
     'activationBkgColor': '#0284c7',
-    'activationBorderColor': '#38bdf8'
+    'activationBorderColor': '#0369a1',
+    'sequenceNumberColor': '#ffffff'
   }
 }}%%
 sequenceDiagram
     autonumber
-    actor Admin as Admin (Touch ID / Face ID / YubiKey)
+    participant Admin as Admin (Touch ID / Face ID / YubiKey)
     participant UI as Keyveil Admin (/_keyveil/admin)
-    participant Store as Opt-In Store (file / GCP SM / db)
+    participant Store as Opt-In Store (file / GCP SM / postgres / db)
     participant SM as Secret Backend (Write-Only)
 
-    rect rgba(79, 70, 229, 0.14)
+    rect rgb(238, 242, 255)
         Admin->>UI: Open one-time bootstrap link or Sign In
         UI-->>Admin: 32-byte single-use WebAuthn challenge
         Admin->>UI: Signed ES256 / RS256 Passkey assertion
         UI-->>Admin: HMAC HttpOnly SameSite=Strict cookie + CSRF token
     end
 
-    rect rgba(124, 58, 237, 0.14)
+    rect rgb(245, 243, 255)
         Admin->>UI: Add Backend / Create Virtual Key / Rotate Secret (+ CSRF)
         opt admin.allow_secret_writes = true
             UI->>SM: Create / addVersion (write-only, never read back)
@@ -155,7 +161,7 @@ sequenceDiagram
         end
     end
 
-    rect rgba(5, 150, 105, 0.14)
+    rect rgb(236, 253, 245)
         UI->>Store: Persist config & Passkey public keys atomically
         Note over UI,Store: Atomic live hot-reload (zero dropped requests)
         UI-->>Admin: Show new Virtual Key ONCE (only SHA-256 stored)
