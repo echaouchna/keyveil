@@ -172,6 +172,18 @@ sequenceDiagram
 
 ## 60-Second Quickstart
 
+### Install — Prebuilt Binary or Docker Image (`ghcr.io`)
+
+```bash
+# Multi-arch FROM scratch Docker image (~10 MB, linux/amd64 + linux/arm64)
+docker run --rm -p 8080:8080 ghcr.io/echaouchna/keyveil:latest serve --ui --admin
+
+# With opt-in Postgres envelope-encrypted vault (pg://)
+docker run --rm -p 8080:8080 ghcr.io/echaouchna/keyveil:latest-postgres serve -c /etc/keyveil/keyveil.yaml
+```
+
+Or download a static binary (Linux `x86_64`/`aarch64` musl & macOS Apple Silicon/Intel, with `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/echaouchna/keyveil/releases/latest).
+
 ### Option A — Zero-Config with Passkey Admin UI (30 seconds)
 
 Every config field is optional, and the Home Page UI, Admin UI, persistence, and secret writes are all **strictly opt-in**:

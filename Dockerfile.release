@@ -1,0 +1,14 @@
+# syntax=docker/dockerfile:1
+# Multi-arch FROM scratch runtime image assembled from natively compiled static musl binaries.
+FROM scratch
+
+ARG TARGETARCH
+COPY dist/${TARGETARCH}/keyveil /keyveil
+
+USER 65532:65532
+
+ENV KEYVEIL_CONFIG=/etc/keyveil/keyveil.yaml
+EXPOSE 8080
+
+ENTRYPOINT ["/keyveil"]
+CMD ["serve"]
