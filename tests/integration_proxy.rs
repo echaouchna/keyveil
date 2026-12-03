@@ -16,7 +16,7 @@ use hyper_util::rt::TokioIo;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -516,11 +516,10 @@ async fn gcp_service_account_oidc_jwks_and_gcp_secret_manager_e2e() {
     let (up_addr, _up_stop) = start_echo_upstream().await;
 
     // 1. Generate a real 2048-bit RSA keypair to act as Google OIDC issuer
-    let mut rng = rand::thread_rng();
-    let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let priv_key = PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
     let pub_key = priv_key.to_public_key();
-    let n_b64 = URL_SAFE_NO_PAD.encode(pub_key.n().to_bytes_be());
-    let e_b64 = URL_SAFE_NO_PAD.encode(pub_key.e().to_bytes_be());
+    let n_b64 = URL_SAFE_NO_PAD.encode(pub_key.n().to_be_bytes_trimmed_vartime());
+    let e_b64 = URL_SAFE_NO_PAD.encode(pub_key.e().to_be_bytes_trimmed_vartime());
     let pem = priv_key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).unwrap();
 
     // 2. Local mock Google JWKS server

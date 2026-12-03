@@ -53,11 +53,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a4c0acd17c34169b6e2a # v2.90.12
-        with:
-          tool: cargo-audit
+      - name: Install SHA-256-verified cargo-audit (v0.23.0)
+        run: |
+          curl -fsSL -o /tmp/cargo-audit.tgz \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz"
+          echo "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  /tmp/cargo-audit.tgz" | sha256sum -c -
+          tar -xzf /tmp/cargo-audit.tgz --strip-components=1 -C /tmp
+          chmod +x /tmp/cargo-audit
       - name: RustSec dependency advisory scan
-        run: cargo audit
+        run: /tmp/cargo-audit audit
 
   docker:
     runs-on: ubuntu-latest

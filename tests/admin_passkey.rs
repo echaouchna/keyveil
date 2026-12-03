@@ -678,8 +678,7 @@ admin:
         .any(|c| c.name == "ui-created-agent"));
 
     // 16. Verify GCP Secret Manager write-only put_secret_version end-to-end against mock SM API
-    let mut rng_rsa = rand::thread_rng();
-    let rsa_priv = rsa::RsaPrivateKey::new(&mut rng_rsa, 2048).unwrap();
+    let rsa_priv = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
     let rsa_pem =
         rsa::pkcs1::EncodeRsaPrivateKey::to_pkcs1_pem(&rsa_priv, rsa::pkcs1::LineEnding::LF)
             .unwrap();

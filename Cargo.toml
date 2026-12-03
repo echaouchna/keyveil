@@ -72,7 +72,8 @@ chrono = { version = "0.4", features = ["serde", "clock"] }
 async-trait = "0.1"
 
 [dev-dependencies]
-rsa = { version = "0.9", features = ["sha2"] }
+rsa = "0.10"
+getrandom = { version = "0.4", features = ["sys_rng"] }
 tempfile = "3"
 
 [profile.dev]

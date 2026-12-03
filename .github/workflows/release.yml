@@ -50,15 +50,19 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-verify
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a4c0acd17c34169b6e2a # v2.90.12
-        with:
-          tool: cargo-audit
+      - name: Install SHA-256-verified cargo-audit (v0.23.0)
+        run: |
+          curl -fsSL -o /tmp/cargo-audit.tgz \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz"
+          echo "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  /tmp/cargo-audit.tgz" | sha256sum -c -
+          tar -xzf /tmp/cargo-audit.tgz --strip-components=1 -C /tmp
+          chmod +x /tmp/cargo-audit
       - name: Format, clippy, and full test gate on tagged revision
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets --all-features -- -D warnings
           cargo test --locked --all-targets --all-features
-          cargo audit
+          /tmp/cargo-audit audit
 
   build-binaries:
     needs: [resolve, verify]
