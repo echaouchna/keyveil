@@ -33,7 +33,7 @@ use crate::metrics::Metrics;
 use crate::policy::{resolve_route, sanitize_and_normalize_path};
 use crate::ratelimit::RateLimiter;
 use crate::secrets::oauth2::OAuth2TokenCache;
-use crate::secrets::{SecretStore, SecretValue};
+use crate::secrets::{SecretProvider, SecretStore, SecretValue};
 use crate::ui::{build_public_info, HOME_HTML};
 
 pub type ProxyBodyError = Box<dyn std::error::Error + Send + Sync>;
@@ -117,8 +117,18 @@ pub struct RuntimeState {
 
 impl RuntimeState {
     pub fn from_config(config: Config, metrics: Arc<Metrics>) -> Result<Self, KeyveilError> {
+        Self::from_config_with_providers(config, metrics, &[])
+    }
+
+    /// Build runtime state with additional custom secret providers (see
+    /// [`SecretStore::from_config_with_providers`]).
+    pub fn from_config_with_providers(
+        config: Config,
+        metrics: Arc<Metrics>,
+        providers: &[Arc<dyn SecretProvider>],
+    ) -> Result<Self, KeyveilError> {
         ensure_crypto_provider();
-        config.validate()?;
+        validate_with_providers(&config, providers)?;
 
         // Warn clearly if static:// dev secrets are used
         let static_count = config
@@ -135,7 +145,7 @@ impl RuntimeState {
 
         let http_client =
             build_http_client(Duration::from_secs(config.server.connect_timeout_secs));
-        Self::from_config_with_client(config, metrics, http_client)
+        Self::build(config, metrics, http_client, providers)
     }
 
     pub fn from_config_with_client(
@@ -143,13 +153,26 @@ impl RuntimeState {
         metrics: Arc<Metrics>,
         http_client: HttpClient,
     ) -> Result<Self, KeyveilError> {
-        config.validate()?;
+        Self::build(config, metrics, http_client, &[])
+    }
+
+    fn build(
+        config: Config,
+        metrics: Arc<Metrics>,
+        http_client: HttpClient,
+        providers: &[Arc<dyn SecretProvider>],
+    ) -> Result<Self, KeyveilError> {
+        validate_with_providers(&config, providers)?;
         let authenticator = Authenticator::new(
             config.callers.clone(),
             config.oidc.clone(),
             config.security.virtual_key_headers.clone(),
         );
-        let secrets = SecretStore::from_config(&config.secrets, Arc::clone(&metrics));
+        let secrets = SecretStore::from_config_with_providers(
+            &config.secrets,
+            Arc::clone(&metrics),
+            providers,
+        )?;
         let oauth2 = OAuth2TokenCache::new(
             Duration::from_secs(config.server.connect_timeout_secs),
             Duration::from_secs(config.secrets.refresh_cooldown_secs),
@@ -170,12 +193,21 @@ impl RuntimeState {
     }
 }
 
+fn validate_with_providers(
+    config: &Config,
+    providers: &[Arc<dyn SecretProvider>],
+) -> Result<(), KeyveilError> {
+    let schemes: Vec<&str> = providers.iter().map(|p| p.scheme()).collect();
+    config.validate_with_secret_schemes(&schemes)
+}
+
 /// Shared application state passed to every incoming connection.
 #[derive(Clone)]
 pub struct AppState {
     runtime: Arc<RwLock<Arc<RuntimeState>>>,
     metrics: Arc<Metrics>,
     admin: Option<Arc<AdminController>>,
+    secret_providers: Arc<[Arc<dyn SecretProvider>]>,
 }
 
 impl AppState {
@@ -187,12 +219,28 @@ impl AppState {
         config: Config,
         admin: Option<Arc<AdminController>>,
     ) -> Result<Self, KeyveilError> {
+        Self::with_secret_providers(config, admin, Vec::new())
+    }
+
+    /// Build `AppState` with additional custom secret providers, for embedding Keyveil as a library
+    /// (e.g. a `keychain://` provider backed by the OS keychain). The providers are kept for every
+    /// later [`AppState::reload`]. Built-in schemes cannot be overridden.
+    pub fn with_secret_providers(
+        config: Config,
+        admin: Option<Arc<AdminController>>,
+        providers: Vec<Arc<dyn SecretProvider>>,
+    ) -> Result<Self, KeyveilError> {
         let metrics = Arc::new(Metrics::new());
-        let rt = Arc::new(RuntimeState::from_config(config, Arc::clone(&metrics))?);
+        let rt = Arc::new(RuntimeState::from_config_with_providers(
+            config,
+            Arc::clone(&metrics),
+            &providers,
+        )?);
         Ok(Self {
             runtime: Arc::new(RwLock::new(rt)),
             metrics,
             admin,
+            secret_providers: providers.into(),
         })
     }
 
@@ -208,6 +256,7 @@ impl AppState {
             runtime: Arc::new(RwLock::new(rt)),
             metrics,
             admin: None,
+            secret_providers: Arc::from(Vec::new()),
         })
     }
 
@@ -219,11 +268,17 @@ impl AppState {
         self.admin.as_ref()
     }
 
+    /// Validate a configuration against the built-in and this state's custom secret schemes.
+    pub fn validate_config(&self, config: &Config) -> Result<(), KeyveilError> {
+        validate_with_providers(config, &self.secret_providers)
+    }
+
     /// Atomically validate and swap a new configuration without dropping in-flight traffic.
     pub async fn reload(&self, new_config: Config) -> Result<(), KeyveilError> {
-        let next = Arc::new(RuntimeState::from_config(
+        let next = Arc::new(RuntimeState::from_config_with_providers(
             new_config,
             Arc::clone(&self.metrics),
+            &self.secret_providers,
         )?);
         let mut guard = self.runtime.write().await;
         *guard = next;

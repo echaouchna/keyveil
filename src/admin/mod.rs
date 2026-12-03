@@ -1163,7 +1163,7 @@ impl AdminController {
         app: &AppState,
         next_cfg: Config,
     ) -> Result<(), KeyveilError> {
-        next_cfg.validate()?;
+        app.validate_config(&next_cfg)?;
         let passkeys = self.inner.lock().await.passkeys.clone();
         let persisted = PersistedAdminState {
             services: next_cfg.services.clone(),

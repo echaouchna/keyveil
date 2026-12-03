@@ -34,3 +34,15 @@ CI checks that `schema/keyveil.schema.json` matches `src/config.rs` byte-for-byt
 
 Implement `SecretProvider` in `src/secrets/`, register its scheme in `SecretStore::from_config`,
 add URI validation in `src/config.rs`, and add an end-to-end integration test in `tests/integration_proxy.rs`.
+
+### Custom providers when embedding Keyveil as a library
+
+Applications that embed Keyveil (for example a desktop app reading secrets from the OS keychain)
+can add a provider without forking: implement `SecretProvider` and pass it to
+`AppState::with_secret_providers(config, admin, vec![provider])`. The rules are:
+
+- The scheme must match `[a-z][a-z0-9-]{0,31}` and must not be a built-in scheme
+  (`gcp`, `pg`, `env`, `file`, `static`), so a custom provider can never intercept them.
+- Configs are checked with `Config::validate_with_secret_schemes`, which accepts only the
+  registered custom schemes. The `keyveil` CLI registers none, so its behaviour is unchanged.
+- Providers are kept across `AppState::reload`.
