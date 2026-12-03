@@ -7,7 +7,7 @@
 [![CI](https://github.com/echaouchna/keyveil/actions/workflows/ci.yml/badge.svg)](https://github.com/echaouchna/keyveil/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Pure%20Rust%20%7C%20rustls-orange.svg)](Cargo.toml)
-[![Runtime](https://img.shields.io/badge/Runtime-~4.7%20MB%20%7C%20Zero%20DB-emerald.svg)](Dockerfile)
+[![Default Build](https://img.shields.io/badge/Default%20Build-~4.7%20MB%20%7C%20Zero%20DB-emerald.svg)](Dockerfile)
 
 A focused, pure-Rust credential-injecting HTTP reverse proxy.<br>
 Workloads authenticate with their existing **cloud identity (GCP Service Account OIDC JWT)** or a **scoped, expiring virtual key** — Keyveil enforces HTTP method/path policy, fetches the real upstream credential from your secret store, strips the caller's token, and injects the real credential upstream over TLS/HTTP2.
@@ -35,7 +35,7 @@ Keyveil is intentionally small and single-purpose. Everything outside the core p
 - **Core (default ~4.7 MB static `musl` binary, zero DB, zero UI):**
   1. **HTTP/1.1 + HTTP/2 reverse proxy** (`hyper` + `rustls`, zero OpenSSL, zero-copy streaming SSE, end-to-end timeouts, all-status response-header scrubbing, `4xx`/`5xx` error-body scrubbing, opt-in `3xx` redirect rejection).
   2. **Workload identity:** Native GCP Service Account OIDC JWT verification (`RS256` JWKS) and constant-time SHA-256 virtual keys with `expires_at` and instant soft-disable.
-  3. **Policy & routing:** Pure Magic 1-to-1 routing (zero URL changes), host/prefix/header routing, `allow_methods`, `*`/`**` `allow_paths` & deny-wins `deny_paths`, traversal guard, per-caller HTTP RPM limits, and opt-in `keyveil check --strict` audit.
+  3. **Policy & routing:** Single-service routing (zero URL prefix needed), host/prefix/header routing, `allow_methods`, `*`/`**` `allow_paths` & deny-wins `deny_paths`, traversal guard, per-caller HTTP RPM limits, and opt-in `keyveil check --strict` audit.
   4. **Secret sources & injection:** `gcp://` (GCP Secret Manager REST v1), `env://`, `file://`, OAuth2 `client_credentials` token exchange (MS Graph, SharePoint, Salesforce, SAP OData), single-flight zeroized cache, and `401` rotation retry.
 - **Optional Extras (disabled unless you opt in):**
   - Embedded Home Page (`--ui` / `ui.enabled: true`)
@@ -145,7 +145,7 @@ flowchart LR
     style Upstreams fill:#10b981,fill-opacity:0.12,stroke:#10b981,stroke-width:2px
 ```
 
-### Pure Magic Routing & Per-Caller Secret Isolation
+### Single-Service Routing & Per-Caller Secret Isolation
 
 When a workload is bound to a single service, it needs **zero URL path changes** — point the existing SDK or gateway at Keyveil. Different callers hitting the same upstream URL receive isolated real secrets and policies:
 
@@ -175,9 +175,10 @@ Choose the right tool for your architecture — Keyveil is deliberately narrower
 
 | Tool | Best Fit | Trade-offs vs. Keyveil |
 | --- | --- | --- |
-| **Keyveil** | Self-hosted, single-binary (~4.7 MB) HTTP/HTTPS credential-injecting proxy for **LiteLLM, CI jobs, and AI agents**, especially on GCP / Cloud Run / Kubernetes / Docker | HTTP/HTTPS only (no raw Postgres/Oracle/SSH wire protocols); GCP SA OIDC + virtual keys (not multi-cloud SPIFFE/AWS/Azure attestation yet); RPM limits are not LLM dollar budgets |
-| **Aembit** | Enterprise workload-IAM control plane with multi-cloud attestation (AWS/Azure/GCP/K8s/GitHub/SPIFFE), centralized compliance UI, and non-HTTP protocols (databases, Snowflake, SSH) | Commercial SaaS / heavier multi-component footprint; pick **Aembit** if you need managed multi-cloud workload attestation or database wire-protocol injection |
-| **HashiCorp Vault Agent / Agent Vault** | Orgs already operating HashiCorp Vault that want dynamic short-lived DB leases, PKI certs, or templated secret files | Vault Agent typically renders secrets to a shared tmpfs/file that the app process still reads; Keyveil keeps the real credential out of the app's filesystem and memory without running a Vault cluster |
+| **Keyveil** | Self-hosted, single-binary (~4.7 MB default build) HTTP/HTTPS credential-injecting reverse proxy for **LiteLLM, CI jobs, and AI agents**, especially on GCP / Cloud Run / Kubernetes / Docker | HTTP/HTTPS only; callers point their base URL at Keyveil; GCP SA OIDC + virtual keys (not multi-cloud SPIFFE/AWS/Azure attestation yet); RPM limits are not LLM dollar budgets |
+| **Agent Vault (Infisical)** | Open-source forward proxy that swaps placeholder credentials on outbound requests | **Agent Vault's strength:** works as a forward proxy with arbitrary CLIs and tools without changing base URLs. **Keyveil's edge:** native GCP workload identity (`RS256` Service Account OIDC JWT) as the caller identity, OAuth2 `client_credentials` token exchange, and per-caller HTTP method/path policy |
+| **Aembit** | Enterprise workload-IAM platform with sidecar/gateway credential injection, workload attestation, and centralized policy governance | Commercial platform with a broader multi-component footprint; pick **Aembit** when you want managed enterprise workload-IAM governance across heterogeneous environments rather than a single self-hosted binary |
+| **HashiCorp Vault Agent** | Orgs already operating HashiCorp Vault that want dynamic short-lived leases, PKI certs, or templated secret files | Vault Agent renders secrets to files/tmpfs that the application process still reads; Keyveil keeps the real credential out of the app's filesystem and memory without running a Vault cluster |
 | **Envoy (`credential_injector` / `ext_authz`)** | Teams already running Envoy/Istio everywhere who want one L7 mesh proxy for mTLS, retries, circuit breaking, and credential injection | Requires managing Envoy/xDS/SDS/Wasm/Lua plumbing; Keyveil trades general mesh breadth for one auditable YAML file with native GCP Secret Manager, OAuth2 `client_credentials`, response-header/error scrubbing, and `keyveil check --strict` out of the box |
 
 ---

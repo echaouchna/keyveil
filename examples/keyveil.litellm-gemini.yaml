@@ -3,12 +3,13 @@
 # Use Keyveil as a secret-blind proxy between LiteLLM and the Gemini Developer API:
 #   LiteLLM  --(x-goog-api-key: kvk_litellm_...)-->  Keyveil  --(x-goog-api-key: AIza...)-->  generativelanguage.googleapis.com
 #
-# In LiteLLM config.yaml, point the Gemini model's api_base to Keyveil and pass the virtual key:
+# In LiteLLM config.yaml, point the Gemini model's api_base to Keyveil (include `/v1beta` because
+# LiteLLM appends `/models/<model>:generateContent` directly to `api_base`) and pass the virtual key:
 #   model_list:
 #     - model_name: gemini-2.5-flash
 #       litellm_params:
 #         model: gemini/gemini-2.5-flash
-#         api_base: http://keyveil.internal:8080
+#         api_base: http://keyveil.internal:8080/v1beta
 #         api_key: os.environ/KEYVEIL_LITELLM_VIRTUAL_KEY
 #
 # Note: Keyveil's rate_limit caps requests per minute (RPM), NOT LLM token or spend budgets.

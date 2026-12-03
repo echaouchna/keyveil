@@ -104,7 +104,7 @@ Keep the virtual key in an environment variable or file read via stdin/curl conf
 4. Verify an invalid key returns `401 Unauthorized`.
 
 ### Step 3 — Cut Over LiteLLM & Remove the Original Gemini Credential
-1. Update LiteLLM's Gemini model configuration to point `api_base` at Keyveil and reference the virtual key secret (e.g. `os.environ/KEYVEIL_LITELLM_VIRTUAL_KEY`).
+1. Update LiteLLM's Gemini model configuration to point `api_base` at Keyveil with `/v1beta` included (for example, `api_base: http://keyveil:8080/v1beta`, since LiteLLM appends `/models/<model>:generateContent` directly to `api_base`) and reference the virtual key secret (e.g. `os.environ/KEYVEIL_LITELLM_VIRTUAL_KEY`).
 2. **Remove the original Gemini API key** from LiteLLM's environment variables, mounted secret volumes, and config files.
 3. **Restart all LiteLLM worker processes / pods** so no in-memory worker still holds the old Gemini key.
 4. Confirm live traffic flows through Keyveil (`keyveil_proxy_requests_total` increments in `/_keyveil/metrics`) and LiteLLM logs show healthy completions.
