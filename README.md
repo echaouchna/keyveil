@@ -20,8 +20,8 @@ Callers authenticate with scoped **virtual keys** or native **GCP Service Accoun
 
 ## Why Keyveil?
 
-- **Protect AI agents & sandboxes:** Hand an agent a scoped virtual key (or its Cloud Run / Vertex AI Service Account) instead of a real OpenAI, GitLab, Microsoft Graph, or Salesforce key. Even if prompt-injected, the agent can never exfiltrate the real secret.
-- **Least privilege on coarse API keys:** Enforce HTTP method allowlists (`GET` only), `*`/`**` path globs, deny-wins rules, traversal rejection, expiry timestamps, and per-caller rate limits at the proxy boundary.
+- **Protect AI agents & gateways (e.g. LiteLLM <-> Gemini):** Hand an agent or gateway a scoped virtual key (or its Cloud Run / Vertex AI Service Account) instead of a real Gemini, OpenAI, GitLab, Microsoft Graph, or Salesforce key. Callers never possess the underlying upstream secret, reducing credential blast radius to the caller's allowed methods, paths, and TTL.
+- **Least privilege on coarse API keys:** Enforce HTTP method allowlists (`GET` only), `*`/`**` path globs, deny-wins rules, traversal rejection, expiry timestamps, and per-caller HTTP request-rate limits (`RPM`/`burst` — pair with LiteLLM/provider quotas for LLM token & spend budgets).
 - **Per-user secret isolation:** Two callers hitting the same upstream URL automatically receive different real secrets from Secret Manager.
 - **Zero-downtime secret rotation:** Rotate a secret once in Secret Manager; on upstream `401`, Keyveil invalidates the stale cache entry and transparently retries with the new version.
 - **Zero-dependency runtime:** No Postgres, no Redis, no OpenSSL — one ~4.7 MB static binary running in `FROM scratch` on a laptop, Docker, Google Cloud Run, or Kubernetes. UI, Passkey Admin, persistence, and secret writes are all **strictly opt-in**.
@@ -228,7 +228,17 @@ curl -H "Authorization: Bearer kvk_..." http://localhost:8080/headers
 | **Magic Routing** | Pure Magic 1-to-1 (zero URL changes) · Subdomain/Host · Custom `path_prefix` · `/s/<service>` · `X-Keyveil-Service` · `default_service` |
 | **Secret Providers** | `gcp://` (pure-Rust GCP Secret Manager REST v1: Cloud Run Metadata Server, SA JSON key, gcloud ADC) · `env://` · `file://` · `static://` (dev) |
 | **Injection Modes** | `bearer` · `header` (with prefix) · `basic` · `query` · `oauth2_client_credentials` (Microsoft Graph, SharePoint, Salesforce, SAP OData, Okta) |
-| **Security** | `zeroize` RAM wiping · Anti-SSRF allowlist · Path traversal & double-encoding rejection · No auto-redirect following · Error-body secret scrubbing · Method + allow/deny path globs · Request size caps · Per-caller rate limits |
+| **Security** | Zeroized secret wrappers (`zeroize`) · Anti-SSRF allowlist · Path traversal & double-encoding rejection · All-status response header scrubbing & opt-in `3xx` rejection · `4xx`/`5xx` error-body scrubbing · Request/response-body idle timeouts · Method + allow/deny path globs · Request size caps · Per-caller RPM limits |
+| **Supply Chain** | Locked `Cargo.lock` builds (`--locked`) · `cargo-audit` RustSec scan · SHA-pinned CI actions · SPDX 2.3 SBOM & SLSA provenance attestations (`gh attestation verify`) |
+
+### LiteLLM <-> Google Gemini (`x-goog-api-key`) Recipe
+
+LiteLLM's native Gemini provider authenticates using `x-goog-api-key`. See [`examples/keyveil.litellm-gemini.yaml`](examples/keyveil.litellm-gemini.yaml) for a turnkey, narrowly scoped configuration that:
+- Accepts LiteLLM's virtual key from `x-goog-api-key` (`security.virtual_key_headers: ["x-goog-api-key"]`), strips it, and injects the real Gemini API key into `x-goog-api-key`.
+- Rejects unexpected upstream `3xx` redirects (`reject_upstream_redirects: true`), scrubs echoed secrets from all response headers and `4xx`/`5xx` error bodies, and preserves active SSE streams (`streamGenerateContent?alt=sse`) while aborting stalled streams via `response_body_idle_timeout_secs`.
+- Scopes access to `generateContent`, `streamGenerateContent`, `embedContent`, `countTokens`, and model listing while explicitly denying `tunedModels`, `files`, `cachedContents`, and `corpora`.
+
+See [`docs/security.md`](docs/security.md) for the complete **Threat Model, Trust Boundaries & Non-Goals** (including trusted-upstream assumptions, userspace zeroization limits, and why HTTP RPM limits are separate from LLM token/spend budgets) and **Migration Notes**.
 | **Operations** | Opt-in Home Page UI (`/_keyveil`) · Opt-in Passkey Admin UI (`/_keyveil/admin`, pure-Rust WebAuthn ES256/RS256) · Opt-in write-only secret rotation · Opt-in persistence (`memory`, `file`, `gcp_secret_manager`, or `--features db` embedded `redb`) · Draft-07 JSON Schema · Prometheus metrics · `SIGHUP` reload · Graceful `SIGTERM` drain |
 
 ---

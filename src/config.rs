@@ -98,9 +98,19 @@ pub struct ServerConfig {
     #[serde(default = "default_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
 
-    /// End-to-end upstream response header timeout, in seconds.
+    /// End-to-end upstream response header timeout, in seconds (default: 120).
     #[serde(default = "default_request_timeout_secs")]
     pub request_timeout_secs: u64,
+
+    /// Deadline in seconds to read the incoming client request body (Slow-POST defense; default: 30).
+    #[serde(default = "default_request_body_timeout_secs")]
+    pub request_body_timeout_secs: u64,
+
+    /// Maximum idle gap in seconds between upstream response body chunks/frames.
+    /// Defaults to `request_timeout_secs` when omitted. Legitimate SSE streams stay alive as long as
+    /// chunks or heartbeats arrive within this window; stalled upstreams abort cleanly.
+    #[serde(default)]
+    pub response_body_idle_timeout_secs: Option<u64>,
 
     /// Maximum time to drain in-flight requests on SIGTERM/SIGINT, in seconds.
     #[serde(default = "default_shutdown_timeout_secs")]
@@ -125,6 +135,8 @@ impl Default for ServerConfig {
             listen: default_listen(),
             connect_timeout_secs: default_connect_timeout_secs(),
             request_timeout_secs: default_request_timeout_secs(),
+            request_body_timeout_secs: default_request_body_timeout_secs(),
+            response_body_idle_timeout_secs: None,
             shutdown_timeout_secs: default_shutdown_timeout_secs(),
             header_read_timeout_secs: default_header_read_timeout_secs(),
             max_connections: default_max_connections(),
@@ -149,6 +161,9 @@ fn default_connect_timeout_secs() -> u64 {
 fn default_request_timeout_secs() -> u64 {
     120
 }
+fn default_request_body_timeout_secs() -> u64 {
+    30
+}
 fn default_shutdown_timeout_secs() -> u64 {
     15
 }
@@ -170,9 +185,19 @@ pub struct SecurityConfig {
     #[serde(default = "default_max_request_body_bytes")]
     pub max_request_body_bytes: usize,
 
-    /// Scrub the real injected secret if an upstream echoes it back in a 4xx/5xx error body.
+    /// Scrub the real injected secret if an upstream echoes it back in a 4xx/5xx error body (default: true).
     #[serde(default = "default_true")]
     pub scrub_error_responses: bool,
+
+    /// Scrub the real injected secret from ALL upstream response headers regardless of HTTP status code (2xx-5xx),
+    /// including `Location`, `WWW-Authenticate`, and custom headers (default: true).
+    #[serde(default = "default_true")]
+    pub scrub_response_headers: bool,
+
+    /// Reject upstream 3xx redirect responses with `502 Bad Gateway` instead of forwarding `Location`
+    /// (default: false; recommended `true` for API/LLM upstreams).
+    #[serde(default)]
+    pub reject_upstream_redirects: bool,
 
     /// Maximum error response body size (bytes) buffered for secret scrubbing (default: 64 KiB).
     #[serde(default = "default_scrub_max_bytes")]
@@ -200,6 +225,8 @@ impl Default for SecurityConfig {
         Self {
             max_request_body_bytes: default_max_request_body_bytes(),
             scrub_error_responses: true,
+            scrub_response_headers: true,
+            reject_upstream_redirects: false,
             scrub_max_bytes: default_scrub_max_bytes(),
             strip_cookies: true,
             virtual_key_headers: Vec::new(),
@@ -636,9 +663,21 @@ pub struct ServiceConfig {
     #[serde(default)]
     pub max_request_body_bytes: Option<usize>,
 
-    /// Optional per-service upstream timeout override in seconds.
+    /// Optional per-service upstream response-header timeout override in seconds.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+
+    /// Optional per-service incoming request-body read timeout override in seconds.
+    #[serde(default)]
+    pub request_body_timeout_secs: Option<u64>,
+
+    /// Optional per-service upstream response-body inter-chunk idle timeout override in seconds.
+    #[serde(default)]
+    pub response_body_idle_timeout_secs: Option<u64>,
+
+    /// Optional per-service override of `security.reject_upstream_redirects`.
+    #[serde(default)]
+    pub reject_upstream_redirects: Option<bool>,
 }
 
 impl fmt::Debug for ServiceConfig {
@@ -857,6 +896,8 @@ impl Config {
 
         if self.server.connect_timeout_secs == 0
             || self.server.request_timeout_secs == 0
+            || self.server.request_body_timeout_secs == 0
+            || self.server.response_body_idle_timeout_secs == Some(0)
             || self.server.header_read_timeout_secs == 0
             || self.server.max_connections == 0
         {
@@ -892,6 +933,14 @@ impl Config {
                 }
             }
 
+            if svc.timeout_secs == Some(0)
+                || svc.request_body_timeout_secs == Some(0)
+                || svc.response_body_idle_timeout_secs == Some(0)
+            {
+                return Err(KeyveilError::Config(format!(
+                    "service '{name}' timeout overrides must be greater than 0"
+                )));
+            }
             if let Some(ref prefix) = svc.path_prefix {
                 if !prefix.starts_with('/') || prefix == "/" || prefix.starts_with("/_keyveil") {
                     return Err(KeyveilError::Config(format!(

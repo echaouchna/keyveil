@@ -1,0 +1,88 @@
+# Keyveil <-> LiteLLM <-> Google Gemini (Native x-goog-api-key) Recipe
+#
+# Use Keyveil as a secret-blind proxy between LiteLLM and the Gemini Developer API:
+#   LiteLLM  --(x-goog-api-key: kvk_litellm_...)-->  Keyveil  --(x-goog-api-key: AIza...)-->  generativelanguage.googleapis.com
+#
+# In LiteLLM config.yaml, point the Gemini model's api_base to Keyveil and pass the virtual key:
+#   model_list:
+#     - model_name: gemini-2.5-flash
+#       litellm_params:
+#         model: gemini/gemini-2.5-flash
+#         api_base: http://keyveil.internal:8080
+#         api_key: os.environ/KEYVEIL_LITELLM_VIRTUAL_KEY
+#
+# Note: Keyveil's rate_limit caps requests per minute (RPM), NOT LLM token or spend budgets.
+# Configure token/dollar budgets in LiteLLM and/or Google Cloud quotas.
+
+version: "1"
+
+server:
+  listen: "0.0.0.0:8080"
+  connect_timeout_secs: 10
+  header_read_timeout_secs: 15
+  request_body_timeout_secs: 30
+  request_timeout_secs: 60
+  # Per-chunk idle deadline for SSE streams (long-running streams stay alive while chunks arrive)
+  response_body_idle_timeout_secs: 60
+  max_connections: 1024
+  log_format: json
+
+security:
+  # Authenticate LiteLLM's virtual key from Gemini's native header, then strip it before forwarding
+  virtual_key_headers:
+    - "x-goog-api-key"
+  scrub_error_responses: true
+  scrub_response_headers: true
+  # Block upstream 3xx redirects (prevents Location token leaks and downstream SSRF)
+  reject_upstream_redirects: true
+  strip_cookies: true
+  max_request_body_bytes: 20971520 # 20 MiB for multimodal prompts
+
+secrets:
+  cache_ttl_secs: 300
+  retry_on_401: true
+  # In production, prefer GCP Secret Manager or Postgres encrypted vault (pg://):
+  # gcp:
+  #   default_project: "my-gcp-project"
+
+services:
+  gemini:
+    description: "Google Gemini Developer API (native x-goog-api-key)"
+    upstream: "https://generativelanguage.googleapis.com"
+    # Replace with `gcp://gemini-api-key` or `pg://gemini-api-key` in production
+    secret: "env://GEMINI_API_KEY"
+    inject:
+      type: header
+      name: "x-goog-api-key"
+      prefix: ""
+    reject_upstream_redirects: true
+    timeout_secs: 60
+    response_body_idle_timeout_secs: 90
+
+callers:
+  - name: "litellm-gateway"
+    # Generate with: keyveil keygen --prefix kvk_litellm
+    virtual_key_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+    # Request-rate protection (RPM/burst), NOT an LLM token or spend budget
+    rate_limit:
+      requests_per_minute: 600
+      burst: 100
+    services:
+      - service: "gemini"
+        allow_methods: ["GET", "POST"]
+        # Narrowly scoped to inference, embeddings, and model listing
+        allow_paths:
+          - "/v1beta/models"
+          - "/v1beta/models/*"
+          - "/v1beta/models/*:generateContent"
+          - "/v1beta/models/*:streamGenerateContent"
+          - "/v1beta/models/*:embedContent"
+          - "/v1beta/models/*:batchEmbedContents"
+          - "/v1beta/models/*:countTokens"
+        # Explicitly deny tuning, file storage, corpora, and context-cache endpoints
+        deny_paths:
+          - "/v1beta/tunedModels**"
+          - "/v1beta/files**"
+          - "/v1beta/cachedContents**"
+          - "/v1beta/corpora**"
+          - "/upload/**"

@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
@@ -11,7 +14,7 @@ use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
@@ -32,7 +35,72 @@ use crate::secrets::oauth2::OAuth2TokenCache;
 use crate::secrets::{SecretStore, SecretValue};
 use crate::ui::{build_public_info, HOME_HTML};
 
-pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
+pub type ProxyBodyError = Box<dyn std::error::Error + Send + Sync>;
+pub type ProxyBody = BoxBody<Bytes, ProxyBodyError>;
+
+/// Streaming response body wrapper enforcing a per-frame idle timeout.
+/// Every received frame resets the timer, so long-running SSE streams with heartbeat/chunk
+/// activity run uninterrupted while stalled upstreams terminate cleanly.
+struct IdleTimeoutBody<B> {
+    inner: B,
+    idle_timeout: Duration,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<B> IdleTimeoutBody<B> {
+    fn new(inner: B, idle_timeout: Duration) -> Self {
+        Self {
+            inner,
+            idle_timeout,
+            sleep: Box::pin(tokio::time::sleep(idle_timeout)),
+        }
+    }
+}
+
+impl<B> Body for IdleTimeoutBody<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<ProxyBodyError>,
+{
+    type Data = Bytes;
+    type Error = ProxyBodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                let next = tokio::time::Instant::now() + self.idle_timeout;
+                self.sleep.as_mut().reset(next);
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err.into()))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => {
+                if self.sleep.as_mut().poll(cx).is_ready() {
+                    warn!(
+                        idle_timeout_secs = self.idle_timeout.as_secs(),
+                        "upstream response body exceeded idle timeout; aborting stream"
+                    );
+                    return Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "upstream response body idle timeout",
+                    )))));
+                }
+                Poll::Pending
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
 
 /// Immutable snapshot of active runtime state, atomically swappable on config reload.
 pub struct RuntimeState {
@@ -345,23 +413,40 @@ async fn proxy_request(
         &normalized_path,
     )?;
 
-    // 5. Enforce maximum request body size
+    // 5. Enforce maximum request body size AND read deadline (Slow-POST defense)
     let max_body = route
         .service
         .max_request_body_bytes
         .unwrap_or(rt.config.security.max_request_body_bytes);
+    let req_body_timeout = Duration::from_secs(
+        route
+            .service
+            .request_body_timeout_secs
+            .unwrap_or(rt.config.server.request_body_timeout_secs),
+    );
 
     let (parts, incoming_body) = req.into_parts();
-    let body_bytes = Limited::new(incoming_body, max_body)
-        .collect()
-        .await
-        .map_err(|_| ProxyError::PayloadTooLarge)?
-        .to_bytes();
+    let body_bytes = tokio::time::timeout(
+        req_body_timeout,
+        Limited::new(incoming_body, max_body).collect(),
+    )
+    .await
+    .map_err(|_| ProxyError::RequestBodyTimeout)?
+    .map_err(|_| ProxyError::PayloadTooLarge)?
+    .to_bytes();
 
     let timeout_secs = route
         .service
         .timeout_secs
         .unwrap_or(rt.config.server.request_timeout_secs);
+    let resp_idle_timeout = Duration::from_secs(
+        route
+            .service
+            .response_body_idle_timeout_secs
+            .or(route.service.timeout_secs)
+            .or(rt.config.server.response_body_idle_timeout_secs)
+            .unwrap_or(rt.config.server.request_timeout_secs),
+    );
 
     // 6. Fetch real secret (zeroized, cached, single-flight) and exchange OAuth2 token if configured
     let secret = rt
@@ -439,6 +524,26 @@ async fn proxy_request(
     let status = upstream_resp.status();
     let latency_ms = started.elapsed().as_millis() as u64;
 
+    // 7b. Optional redirect-rejection policy (blocks upstream 3xx Location forwarding)
+    let reject_redirects = route
+        .service
+        .reject_upstream_redirects
+        .unwrap_or(rt.config.security.reject_upstream_redirects);
+    if status.is_redirection() && reject_redirects {
+        warn!(
+            caller = %auth_caller.name,
+            service = %route.service_name,
+            status = status.as_u16(),
+            "rejected upstream 3xx redirect per reject_upstream_redirects policy"
+        );
+        rt.metrics.record_proxy_request(
+            &route.service_name,
+            StatusCode::BAD_GATEWAY.as_u16(),
+            latency_ms,
+        );
+        return Err(ProxyError::UpstreamRedirectRejected);
+    }
+
     // 8. Structured audit log (NEVER logs secrets, auth headers, or query params)
     let auth_kind = match auth_caller.method {
         AuthMethod::VirtualKey => "virtual_key",
@@ -459,12 +564,15 @@ async fn proxy_request(
     rt.metrics
         .record_proxy_request(&route.service_name, status.as_u16(), latency_ms);
 
-    // 9. Build downstream response (strip hop-by-hop; scrub echoed secrets on 4xx/5xx; stream 2xx/3xx)
+    // 9. Build downstream response:
+    //    - Strip hop-by-hop headers
+    //    - Scrub echoed secrets from ALL response headers regardless of status code (2xx-5xx)
+    //    - Scrub 4xx/5xx error bodies (bounded by idle timeout & scrub_max_bytes)
+    //    - Stream 2xx/3xx bodies with per-frame idle timeout (preserves active SSE streams)
     let (resp_parts, resp_body) = upstream_resp.into_parts();
     let cleaned_headers = strip_response_hop_by_hop(&resp_parts.headers);
 
-    if status.as_u16() >= 400 && rt.config.security.scrub_error_responses {
-        // Scrub echoed secrets from error response headers as well
+    let final_headers = if rt.config.security.scrub_response_headers {
         let (scrubbed_headers, hdr_scrubbed) =
             scrub_response_headers(&cleaned_headers, effective_secret.expose(), route.inject);
         if hdr_scrubbed {
@@ -473,10 +581,15 @@ async fn proxy_request(
                 caller = %auth_caller.name,
                 service = %route.service_name,
                 status = status.as_u16(),
-                "scrubbed echoed secret from upstream error response headers"
+                "scrubbed echoed secret from upstream response headers"
             );
         }
+        scrubbed_headers
+    } else {
+        cleaned_headers
+    };
 
+    if status.as_u16() >= 400 && rt.config.security.scrub_error_responses {
         // Compressed (gzip/br/deflate) error bodies cannot be reliably scanned without full
         // decompression -> return safe sanitized JSON to prevent compressed secret leakage.
         if resp_parts
@@ -496,9 +609,13 @@ async fn proxy_request(
         }
 
         let scrub_limit = rt.config.security.scrub_max_bytes;
-        let collected = Limited::new(resp_body, scrub_limit).collect().await;
+        let collected = tokio::time::timeout(
+            resp_idle_timeout,
+            Limited::new(resp_body, scrub_limit).collect(),
+        )
+        .await;
         match collected {
-            Ok(col) => {
+            Ok(Ok(col)) => {
                 let raw_bytes = col.to_bytes();
                 let (scrubbed, did_scrub) =
                     scrub_secret_bytes(&raw_bytes, effective_secret.expose(), route.inject);
@@ -513,7 +630,7 @@ async fn proxy_request(
                 }
                 let mut builder = Response::builder().status(status);
                 if let Some(hdrs) = builder.headers_mut() {
-                    for (k, v) in scrubbed_headers {
+                    for (k, v) in final_headers {
                         if let Some(name) = k {
                             if name != http::header::CONTENT_LENGTH
                                 && name != http::header::TRANSFER_ENCODING
@@ -530,6 +647,14 @@ async fn proxy_request(
                 return Ok(builder.body(full_body(scrubbed)).unwrap());
             }
             Err(_) => {
+                warn!(
+                    service = %route.service_name,
+                    status = status.as_u16(),
+                    "upstream error body timed out"
+                );
+                return Err(ProxyError::UpstreamTimeout);
+            }
+            Ok(Err(_)) => {
                 // Error response exceeded scrub_max_bytes: return safe generic upstream error
                 // instead of risking leaking an echoed secret in an oversized error body.
                 error!(
@@ -545,16 +670,18 @@ async fn proxy_request(
         }
     }
 
-    // Zero-copy streaming passthrough for 2xx / 3xx (including SSE & chunked streams)
+    // Zero-copy streaming passthrough for 2xx / 3xx with per-frame idle timeout
+    // (preserves long-running SSE streams with heartbeat/chunk activity, aborts stalled upstreams).
     let mut builder = Response::builder().status(status);
     if let Some(hdrs) = builder.headers_mut() {
-        for (k, v) in cleaned_headers {
+        for (k, v) in final_headers {
             if let Some(name) = k {
                 hdrs.append(name, v);
             }
         }
     }
-    Ok(builder.body(resp_body.boxed()).unwrap())
+    let timed_body: ProxyBody = IdleTimeoutBody::new(resp_body, resp_idle_timeout).boxed();
+    Ok(builder.body(timed_body).unwrap())
 }
 
 #[allow(clippy::too_many_arguments)]

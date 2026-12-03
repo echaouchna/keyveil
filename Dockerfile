@@ -8,19 +8,19 @@ RUN apk add --no-cache musl-dev
 WORKDIR /src
 
 # Cache dependency compilation
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src/ui && \
     echo "fn main() {}" > src/main.rs && \
     echo "" > src/lib.rs && \
     echo "" > src/ui/index.html && \
     echo "" > src/ui/admin.html && \
-    if [ -n "$FEATURES" ]; then cargo build --release --features "$FEATURES"; else cargo build --release; fi && \
+    if [ -n "$FEATURES" ]; then cargo build --locked --release --features "$FEATURES"; else cargo build --locked --release; fi && \
     rm -rf src
 
 # Build Keyveil
 COPY src ./src
 RUN touch src/main.rs src/lib.rs && \
-    if [ -n "$FEATURES" ]; then cargo build --release --features "$FEATURES"; else cargo build --release; fi
+    if [ -n "$FEATURES" ]; then cargo build --locked --release --features "$FEATURES"; else cargo build --locked --release; fi
 
 # --- Stage 2: Minimal scratch runtime (~10 MB, zero shell, zero OS CVEs) ---
 FROM scratch

@@ -759,12 +759,12 @@
             <p>Verifies Google OIDC tokens locally against cached JWKS with strict <code>RS256</code>-only enforcement, <code>iss</code>/<code>aud</code>/<code>email_verified</code> checks, and rate-limited <code>kid</code> rotation.</p>
           </div>
           <div class="feature-card">
-            <h3>Error-Body Secret Scrubbing</h3>
-            <p>If an upstream echoes the injected token in a <code>4xx</code>/<code>5xx</code> error (raw, URL-encoded, or Basic-encoded), Keyveil redacts it before returning the response.</p>
+            <h3>Header &amp; Error Secret Scrubbing</h3>
+            <p>Scrubs echoed secrets (raw, URL-encoded, Basic-encoded) from response headers across all status codes and from <code>4xx</code>/<code>5xx</code> error bodies.</p>
           </div>
           <div class="feature-card">
             <h3>Anti-SSRF &amp; Path Hardening</h3>
-            <p>Strictly allowlisted upstream URLs, canonical <code>Host</code> rewrite, no auto-redirect following (<code>3xx</code> never leaks secrets), and rejection of <code>..</code>, <code>%2e</code>, <code>%00</code>, and <code>\</code> traversal.</p>
+            <p>Strictly allowlisted upstream URLs, canonical <code>Host</code> rewrite, optional <code>3xx</code> redirect rejection, and rejection of <code>..</code>, <code>%2e</code>, <code>%00</code>, and <code>\</code> traversal.</p>
           </div>
           <div class="feature-card">
             <h3>Zero-Downtime 401 Rotation</h3>

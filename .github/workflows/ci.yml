@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   GIT_DEFAULT_HASH: sha256
@@ -12,31 +15,58 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        feature_set:
+          - name: default
+            flags: ""
+          - name: db
+            flags: "--features db"
+          - name: postgres
+            flags: "--features postgres"
+          - name: all-features
+            flags: "--all-features"
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ci-${{ matrix.feature_set.name }}
       - name: Format check
+        if: matrix.feature_set.name == 'default'
         run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Test (unit + integration + schema sync)
-        run: cargo test --all-targets
+      - name: Clippy (${{ matrix.feature_set.name }})
+        run: cargo clippy --locked --all-targets ${{ matrix.feature_set.flags }} -- -D warnings
+      - name: Test (${{ matrix.feature_set.name }})
+        run: cargo test --locked --all-targets ${{ matrix.feature_set.flags }}
       - name: Validate example configs
+        if: matrix.feature_set.name == 'all-features'
         run: |
-          cargo run -- check -c examples/keyveil.quickstart.yaml
-          cargo run -- check -c examples/keyveil.enterprise.yaml
+          cargo run --locked --all-features -- check -c examples/keyveil.quickstart.yaml
+          cargo run --locked --all-features -- check -c examples/keyveil.enterprise.yaml
+          cargo run --locked --all-features -- check -c examples/keyveil.litellm-gemini.yaml
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a4c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-audit
+      - name: RustSec dependency advisory scan
+        run: cargo audit
 
   docker:
     runs-on: ubuntu-latest
-    needs: check
+    needs: [check, audit]
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build scratch image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: false

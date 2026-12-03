@@ -1,5 +1,4 @@
 /target
-Cargo.lock
 *.local.yaml
 .env
 .DS_Store

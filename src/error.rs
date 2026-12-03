@@ -44,6 +44,9 @@ pub enum ProxyError {
     #[error("payload too large")]
     PayloadTooLarge,
 
+    #[error("request body read timed out")]
+    RequestBodyTimeout,
+
     #[error("rate limit exceeded")]
     RateLimited { retry_after_secs: u64 },
 
@@ -52,6 +55,9 @@ pub enum ProxyError {
 
     #[error("upstream error: {0}")]
     UpstreamError(String),
+
+    #[error("upstream redirect rejected")]
+    UpstreamRedirectRejected,
 
     #[error("upstream timeout")]
     UpstreamTimeout,
@@ -87,6 +93,11 @@ impl ProxyError {
                 "payload_too_large",
                 "Request body exceeds maximum allowed size",
             ),
+            ProxyError::RequestBodyTimeout => (
+                StatusCode::REQUEST_TIMEOUT,
+                "request_timeout",
+                "Timed out while reading request body",
+            ),
             ProxyError::RateLimited { .. } => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",
@@ -101,6 +112,11 @@ impl ProxyError {
                 StatusCode::BAD_GATEWAY,
                 "bad_gateway",
                 "Upstream service request failed",
+            ),
+            ProxyError::UpstreamRedirectRejected => (
+                StatusCode::BAD_GATEWAY,
+                "upstream_redirect_rejected",
+                "Upstream returned a redirect response which is blocked by policy",
             ),
             ProxyError::UpstreamTimeout => (
                 StatusCode::GATEWAY_TIMEOUT,
@@ -118,9 +134,11 @@ impl ProxyError {
             ProxyError::Forbidden(r) => format!("forbidden:{r}"),
             ProxyError::ServiceNotFound(r) => format!("not_found:{r}"),
             ProxyError::PayloadTooLarge => "payload_too_large".to_string(),
+            ProxyError::RequestBodyTimeout => "request_body_timeout".to_string(),
             ProxyError::RateLimited { .. } => "rate_limited".to_string(),
             ProxyError::SecretError(r) => format!("secret_error:{r}"),
             ProxyError::UpstreamError(r) => format!("upstream_error:{r}"),
+            ProxyError::UpstreamRedirectRejected => "upstream_redirect_rejected".to_string(),
             ProxyError::UpstreamTimeout => "upstream_timeout".to_string(),
         }
     }

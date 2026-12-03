@@ -76,8 +76,10 @@
       "default": {
         "enable_path_routing": true,
         "max_request_body_bytes": 10485760,
+        "reject_upstream_redirects": false,
         "scrub_error_responses": true,
         "scrub_max_bytes": 65536,
+        "scrub_response_headers": true,
         "service_header": "x-keyveil-service",
         "strip_cookies": true,
         "virtual_key_headers": []
@@ -96,7 +98,9 @@
         "listen": "0.0.0.0:8080",
         "log_format": "json",
         "max_connections": 1024,
+        "request_body_timeout_secs": 30,
         "request_timeout_secs": 120,
+        "response_body_idle_timeout_secs": null,
         "shutdown_timeout_secs": 15
       },
       "allOf": [
@@ -840,8 +844,13 @@
           "format": "uint",
           "minimum": 0.0
         },
+        "reject_upstream_redirects": {
+          "description": "Reject upstream 3xx redirect responses with `502 Bad Gateway` instead of forwarding `Location` (default: false; recommended `true` for API/LLM upstreams).",
+          "default": false,
+          "type": "boolean"
+        },
         "scrub_error_responses": {
-          "description": "Scrub the real injected secret if an upstream echoes it back in a 4xx/5xx error body.",
+          "description": "Scrub the real injected secret if an upstream echoes it back in a 4xx/5xx error body (default: true).",
           "default": true,
           "type": "boolean"
         },
@@ -851,6 +860,11 @@
           "type": "integer",
           "format": "uint",
           "minimum": 0.0
+        },
+        "scrub_response_headers": {
+          "description": "Scrub the real injected secret from ALL upstream response headers regardless of HTTP status code (2xx-5xx), including `Location`, `WWW-Authenticate`, and custom headers (default: true).",
+          "default": true,
+          "type": "boolean"
         },
         "service_header": {
           "description": "Header name callers can send to explicitly pick a service (default: `X-Keyveil-Service`).",
@@ -912,10 +926,27 @@
           "format": "uint",
           "minimum": 0.0
         },
+        "request_body_timeout_secs": {
+          "description": "Deadline in seconds to read the incoming client request body (Slow-POST defense; default: 30).",
+          "default": 30,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "request_timeout_secs": {
-          "description": "End-to-end upstream response header timeout, in seconds.",
+          "description": "End-to-end upstream response header timeout, in seconds (default: 120).",
           "default": 120,
           "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "response_body_idle_timeout_secs": {
+          "description": "Maximum idle gap in seconds between upstream response body chunks/frames. Defaults to `request_timeout_secs` when omitted. Legitimate SSE streams stay alive as long as chunks or heartbeats arrive within this window; stalled upstreams abort cleanly.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint64",
           "minimum": 0.0
         },
@@ -1037,6 +1068,34 @@
             "null"
           ]
         },
+        "reject_upstream_redirects": {
+          "description": "Optional per-service override of `security.reject_upstream_redirects`.",
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "request_body_timeout_secs": {
+          "description": "Optional per-service incoming request-body read timeout override in seconds.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "response_body_idle_timeout_secs": {
+          "description": "Optional per-service upstream response-body inter-chunk idle timeout override in seconds.",
+          "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
         "secret": {
           "description": "Default secret URI for this service (`gcp://...`, `env://...`, `file://...`, or `static://...` for dev). May be omitted if every caller binding overrides `secret` individually.",
           "default": null,
@@ -1059,7 +1118,7 @@
           "type": "boolean"
         },
         "timeout_secs": {
-          "description": "Optional per-service upstream timeout override in seconds.",
+          "description": "Optional per-service upstream response-header timeout override in seconds.",
           "default": null,
           "type": [
             "integer",
