@@ -2,29 +2,89 @@
 
 # Keyveil
 
-**Hide the real secrets. Grant virtual access to anything.**
+**Your workloads already have identities. Stop giving them API keys.**
 
 [![CI](https://github.com/echaouchna/keyveil/actions/workflows/ci.yml/badge.svg)](https://github.com/echaouchna/keyveil/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Pure%20Rust%20%7C%20rustls-orange.svg)](Cargo.toml)
 [![Runtime](https://img.shields.io/badge/Runtime-~4.7%20MB%20%7C%20Zero%20DB-emerald.svg)](Dockerfile)
 
-A single-purpose, secret-blind HTTP reverse proxy written in pure Rust.<br>
-Callers authenticate with scoped **virtual keys** or native **GCP Service Account OIDC tokens** — Keyveil magically resolves their backend, fetches the real secret from **Secret Manager** into zeroized RAM, enforces method/path policy, strips caller credentials, and injects the real secret upstream.
+A focused, pure-Rust credential-injecting HTTP reverse proxy.<br>
+Workloads authenticate with their existing **cloud identity (GCP Service Account OIDC JWT)** or a **scoped, expiring virtual key** — Keyveil enforces HTTP method/path policy, fetches the real upstream credential from your secret store, strips the caller's token, and injects the real credential upstream over TLS/HTTP2.
 
-[Quickstart](#60-second-quickstart) · [Architecture](#architecture) · [Supported Backends](docs/backends.md) · [Configuration](docs/configuration.md) · [Security](docs/security.md) · [Deploy Anywhere](docs/deployment.md)
+[5-Minute Demo](#5-minute-demo-litellm--keyveil--gemini) · [Core vs. Optional Extras](#scope-core-vs-optional-extras) · [Architecture](#architecture) · [Keyveil vs. Alternatives](#keyveil-vs-aembit--agent-vault--envoy-credential-injector) · [Security & Threat Model](docs/security.md) · [Runbooks](docs/deployment-profiles-and-runbook.md)
 
 </div>
 
 ---
 
-## Why Keyveil?
+## Three Workloads That Shouldn't Hold Real API Keys
 
-- **Protect AI agents & gateways (e.g. LiteLLM <-> Gemini):** Hand an agent or gateway a scoped virtual key (or its Cloud Run / Vertex AI Service Account) instead of a real Gemini, OpenAI, GitLab, Microsoft Graph, or Salesforce key. Callers never possess the underlying upstream secret, reducing credential blast radius to the caller's allowed methods, paths, and TTL.
-- **Least privilege on coarse API keys:** Enforce HTTP method allowlists (`GET` only), `*`/`**` path globs, deny-wins rules, traversal rejection, expiry timestamps, and per-caller HTTP request-rate limits (`RPM`/`burst` — pair with LiteLLM/provider quotas for LLM token & spend budgets).
-- **Per-user secret isolation:** Two callers hitting the same upstream URL automatically receive different real secrets from Secret Manager.
-- **Zero-downtime secret rotation:** Rotate a secret once in Secret Manager; on upstream `401`, Keyveil invalidates the stale cache entry and transparently retries with the new version.
-- **Zero-dependency runtime:** No Postgres, no Redis, no OpenSSL — one ~4.7 MB static binary running in `FROM scratch` on a laptop, Docker, Google Cloud Run, or Kubernetes. UI, Passkey Admin, persistence, and secret writes are all **strictly opt-in**.
+| Workload | What the workload presents | What Keyveil enforces & injects |
+| --- | --- | --- |
+| **LiteLLM & LLM Gateways** | Scoped, expiring virtual key in `x-goog-api-key` (or `Authorization`) | Strips the virtual key, blocks `tunedModels` / `files` / `cachedContents` / `3xx` redirects, injects the real Gemini/OpenAI key over HTTP/2, streams SSE cleanly |
+| **CI Pipelines** | Native **GCP Service Account OIDC JWT** (`RS256` verified locally via Google JWKS) or short-lived job virtual key | Zero static GitLab/SaaS tokens in CI variables; restricts jobs to specific API methods and paths (e.g. `GET` only, denying `.../variables/**`) |
+| **AI Agents & Sandboxes** | Per-agent virtual key or Cloud Run / Vertex AI Service Account OIDC token | Per-caller secret isolation on shared upstreams (OpenAI, GitLab, MS Graph, SharePoint, Salesforce, SAP OData), narrow path globs, expiry timestamps, and HTTP RPM caps |
+
+---
+
+## Scope: Core vs. Optional Extras
+
+Keyveil is intentionally small and single-purpose. Everything outside the core proxy is **off by default** and opt-in:
+
+- **Core (default ~4.7 MB static `musl` binary, zero DB, zero UI):**
+  1. **HTTP/1.1 + HTTP/2 reverse proxy** (`hyper` + `rustls`, zero OpenSSL, zero-copy streaming SSE, end-to-end timeouts, all-status response-header scrubbing, `4xx`/`5xx` error-body scrubbing, opt-in `3xx` redirect rejection).
+  2. **Workload identity:** Native GCP Service Account OIDC JWT verification (`RS256` JWKS) and constant-time SHA-256 virtual keys with `expires_at` and instant soft-disable.
+  3. **Policy & routing:** Pure Magic 1-to-1 routing (zero URL changes), host/prefix/header routing, `allow_methods`, `*`/`**` `allow_paths` & deny-wins `deny_paths`, traversal guard, per-caller HTTP RPM limits, and opt-in `keyveil check --strict` audit.
+  4. **Secret sources & injection:** `gcp://` (GCP Secret Manager REST v1), `env://`, `file://`, OAuth2 `client_credentials` token exchange (MS Graph, SharePoint, Salesforce, SAP OData), single-flight zeroized cache, and `401` rotation retry.
+- **Optional Extras (disabled unless you opt in):**
+  - Embedded Home Page (`--ui` / `ui.enabled: true`)
+  - Passkey-only Admin UI & write-only secret rotation (`--admin` / `admin.enabled: true`, pure-Rust WebAuthn ES256/RS256)
+  - Embedded ACID state store (`--features db`, `redb`)
+  - Envelope-encrypted PostgreSQL secret backend & HA state store (`--features postgres`, AES-256-GCM + AAD + external MasterKey or GCP Cloud KMS KEK)
+
+---
+
+## 5-Minute Demo: LiteLLM -> Keyveil -> Gemini
+
+The fastest way to see Keyveil in action is [`examples/litellm-gemini-demo/`](examples/litellm-gemini-demo/): **Keyveil** holds `GEMINI_API_KEY`, while **LiteLLM** receives **only** a scoped, expiring virtual key (`KEYVEIL_LITELLM_VIRTUAL_KEY`).
+
+```bash
+cd examples/litellm-gemini-demo
+cp .env.example .env
+
+# 1. Generate a virtual key for LiteLLM (put the sha256 hash in keyveil.yaml and the kvk_... key + GEMINI_API_KEY in .env)
+docker run --rm ghcr.io/echaouchna/keyveil:latest \
+  keygen --prefix kvk_litellm --name litellm-demo
+
+# 2. Validate strict policy (0 warnings) and start Keyveil + LiteLLM
+docker run --rm -v "$PWD/keyveil.yaml:/etc/keyveil/keyveil.yaml:ro" \
+  ghcr.io/echaouchna/keyveil:latest check --strict -c /etc/keyveil/keyveil.yaml
+docker compose up -d
+
+# 3. Call Gemini through LiteLLM (streaming SSE works over HTTP/2)
+curl -N http://127.0.0.1:4000/v1/chat/completions \
+  -H "Authorization: Bearer sk-litellm-local-demo" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gemini-2.5-flash","stream":true,"messages":[{"role":"user","content":"Say hello in 5 words"}]}'
+
+# 4. Prove LiteLLM never received GEMINI_API_KEY and denied endpoints return 403
+docker compose exec litellm env | grep -i gemini || echo "Confirmed: zero GEMINI_API_KEY in litellm"
+curl -i http://127.0.0.1:8080/v1beta/tunedModels \
+  -H "x-goog-api-key: $(grep '^KEYVEIL_LITELLM_VIRTUAL_KEY=' .env | cut -d= -f2-)"
+```
+
+> **Install without Docker Compose:** Grab a static binary (`x86_64`/`aarch64` Linux `musl`, macOS Apple Silicon/Intel, `SHA256SUMS.txt`, SPDX 2.3 SBOM, and SLSA attestations) from [GitHub Releases](https://github.com/echaouchna/keyveil/releases/latest), or run `ghcr.io/echaouchna/keyveil:latest` (`:latest-postgres` for the optional Postgres backend).
+
+### Declarative YAML Quickstart (Zero UI, Zero DB)
+
+```bash
+keyveil init -o keyveil.yaml
+keyveil check --strict -c examples/keyveil.litellm-gemini.yaml
+keyveil serve -c keyveil.yaml
+```
+
+*(Optional interactive setup: `keyveil serve --ui --admin --admin-file ./keyveil-state.json` starts with zero config file and a one-time Passkey enrollment link.)*
 
 ---
 
@@ -34,31 +94,31 @@ Callers authenticate with scoped **virtual keys** or native **GCP Service Accoun
 
 ```mermaid
 flowchart LR
-    subgraph Callers["Untrusted Callers · Zero Real Secrets"]
-        C1(["AI Agent / CLI<br/>Virtual Key kvk_..."]):::caller
-        C2(["Cloud Run / GKE<br/>GCP SA OIDC JWT"]):::caller
+    subgraph Callers["Workloads · Zero Real Upstream Secrets"]
+        C1(["LiteLLM / AI Agents<br/>Scoped Virtual Key"]):::caller
+        C2(["CI / Cloud Run / GKE<br/>GCP SA OIDC JWT"]):::caller
     end
 
-    subgraph Keyveil["Keyveil · ~4.7 MB Pure-Rust Binary"]
+    subgraph Keyveil["Keyveil · ~4.7 MB Pure-Rust Proxy"]
         direction TB
-        S1["1. Path Guard<br/>Blocks .., %2e, %00, \\"]:::guard
-        S2{"2. Stateless Auth<br/>Constant-Time SHA-256<br/>or RS256 Google JWKS"}:::auth
-        S3["3. Magic Router & Policy<br/>Methods · Path Globs · Rate Limit"]:::core
-        S4["4. Strip & Inject<br/>Drop Caller Key & Cookies<br/>Zero-Copy Stream · Scrub 4xx/5xx"]:::core
+        S1["1. Path & Size Guard<br/>Blocks .., %2e, %00, \\ · Body Timeout"]:::guard
+        S2{"2. Workload Identity<br/>Constant-Time SHA-256<br/>or RS256 Google JWKS"}:::auth
+        S3["3. Router & Policy<br/>Methods · Path Globs · RPM Limit"]:::core
+        S4["4. Strip & Inject<br/>Drop Caller Key & Host · HTTP/2<br/>Scrub Headers & 4xx/5xx · Idle Timeout"]:::core
         S1 --> S2 --> S3 --> S4
     end
 
-    subgraph Secrets["Zeroized Single-Flight Cache"]
-        SM[("GCP Secret Manager<br/>pg:// · env:// · file://")]:::secret
+    subgraph Secrets["Single-Flight Zeroized Cache"]
+        SM[("GCP Secret Manager<br/>env:// · file:// · opt-in pg://")]:::secret
         OA["OAuth2 Token Exchange<br/>client_credentials"]:::oauth
         SM --> OA
     end
 
-    subgraph Upstreams["Allowlisted Upstreams · rustls"]
-        U1["OpenAI / Anthropic"]:::upstream
-        U2["MS Graph / SharePoint"]:::upstream
-        U3["Salesforce / SAP OData"]:::upstream
-        U4["GitLab / Oracle ORDS"]:::upstream
+    subgraph Upstreams["Allowlisted HTTPS Upstreams · rustls"]
+        U1["Gemini / OpenAI / Anthropic"]:::upstream
+        U2["GitLab / Internal REST"]:::upstream
+        U3["MS Graph / SharePoint"]:::upstream
+        U4["Salesforce / SAP OData"]:::upstream
     end
 
     C1 --> S1
@@ -87,17 +147,17 @@ flowchart LR
 
 ### Pure Magic Routing & Per-Caller Secret Isolation
 
-When a caller is bound to a single service, they need **zero URL changes** — they simply point their existing SDK at Keyveil with their virtual key. Two callers hitting the exact same endpoint receive completely isolated upstream secrets and policies:
+When a workload is bound to a single service, it needs **zero URL path changes** — point the existing SDK or gateway at Keyveil. Different callers hitting the same upstream URL receive isolated real secrets and policies:
 
 ```mermaid
 flowchart LR
-    A(["Alice<br/>Bearer kvk_alice..."]):::alice -->|POST /v1/chat/completions| K{"Keyveil<br/>Caller -> Route -> Secret"}:::hub
-    B(["Bob<br/>Bearer kvk_bob..."]):::bob -->|GET /v1/models| K
-    C(["CI Service Account<br/>Bearer Google-OIDC-JWT"]):::ci -->|GET /gitlab/api/v4/projects| K
+    A(["LiteLLM Gateway<br/>x-goog-api-key: kvk_litellm..."]):::alice -->|POST /v1beta/models/...:streamGenerateContent| K{"Keyveil<br/>Identity -> Policy -> Secret"}:::hub
+    B(["CI Pipeline SA<br/>Bearer Google-OIDC-JWT"]):::ci -->|GET /gitlab/api/v4/projects| K
+    C(["Coding Agent<br/>Bearer kvk_agent..."]):::bob -->|POST /v1/chat/completions| K
 
-    K -->|"Inject gcp://openai-alice<br/>Allow POST /v1/chat/*"| O["api.openai.com"]:::openai
-    K -->|"Inject gcp://openai-bob<br/>Allow GET /v1/models"| O
-    K -->|"Inject PRIVATE-TOKEN<br/>Deny .../variables/**"| G["gitlab.example.com"]:::gitlab
+    K -->|"Inject gcp://gemini-prod<br/>Allow :generateContent · Deny tunedModels"| G1["generativelanguage.googleapis.com"]:::openai
+    K -->|"Inject PRIVATE-TOKEN<br/>GET only · Deny .../variables/**"| G2["gitlab.example.com"]:::gitlab
+    K -->|"Inject gcp://openai-agent<br/>Allow POST /v1/chat/*"| G3["api.openai.com"]:::openai
 
     classDef alice fill:#db2777,stroke:#f472b6,stroke-width:2px,color:#ffffff,font-weight:bold
     classDef bob fill:#d97706,stroke:#fbbf24,stroke-width:2px,color:#ffffff,font-weight:bold
@@ -107,150 +167,36 @@ flowchart LR
     classDef gitlab fill:#ea580c,stroke:#fb923c,stroke-width:2px,color:#ffffff,font-weight:bold
 ```
 
-### Opt-In Passkey Admin Control Plane
+---
 
-Disabled by default (`admin.enabled: false`). When opted in, Keyveil serves a hardware-backed **WebAuthn Passkey** Admin UI (`/_keyveil/admin`) with pluggable persistence and optional **write-only** secret rotation:
+## Keyveil vs. Aembit / Agent Vault / Envoy Credential Injector
 
-```mermaid
-%%{init: {
-  'theme': 'base',
-  'themeVariables': {
-    'primaryColor': '#0284c7',
-    'primaryTextColor': '#0f172a',
-    'primaryBorderColor': '#0284c7',
-    'lineColor': '#0284c7',
-    'secondaryColor': '#4f46e5',
-    'tertiaryColor': '#f8fafc',
-    'actorBkg': '#4f46e5',
-    'actorBorder': '#3730a3',
-    'actorTextColor': '#ffffff',
-    'actorLineColor': '#64748b',
-    'signalColor': '#0369a1',
-    'signalTextColor': '#0f172a',
-    'labelBoxBkgColor': '#4f46e5',
-    'labelBoxBorderColor': '#3730a3',
-    'labelTextColor': '#ffffff',
-    'loopTextColor': '#1e1b4b',
-    'noteBkgColor': '#0f766e',
-    'noteTextColor': '#ffffff',
-    'noteBorderColor': '#0d9488',
-    'activationBkgColor': '#0284c7',
-    'activationBorderColor': '#0369a1',
-    'sequenceNumberColor': '#ffffff'
-  }
-}}%%
-sequenceDiagram
-    autonumber
-    participant Admin as Admin (Touch ID / Face ID / YubiKey)
-    participant UI as Keyveil Admin (/_keyveil/admin)
-    participant Store as Opt-In Store (file / GCP SM / postgres / db)
-    participant SM as Secret Backend (Write-Only)
+Choose the right tool for your architecture — Keyveil is deliberately narrower than full IAM platforms or service meshes:
 
-    rect rgb(238, 242, 255)
-        Admin->>UI: Open one-time bootstrap link or Sign In
-        UI-->>Admin: 32-byte single-use WebAuthn challenge
-        Admin->>UI: Signed ES256 / RS256 Passkey assertion
-        UI-->>Admin: HMAC HttpOnly SameSite=Strict cookie + CSRF token
-    end
-
-    rect rgb(245, 243, 255)
-        Admin->>UI: Add Backend / Create Virtual Key / Rotate Secret (+ CSRF)
-        opt admin.allow_secret_writes = true
-            UI->>SM: Create / addVersion (write-only, never read back)
-            Note over UI,SM: Immediately evicts cached secret URI
-        end
-    end
-
-    rect rgb(236, 253, 245)
-        UI->>Store: Persist config & Passkey public keys atomically
-        Note over UI,Store: Atomic live hot-reload (zero dropped requests)
-        UI-->>Admin: Show new Virtual Key ONCE (only SHA-256 stored)
-    end
-```
+| Tool | Best Fit | Trade-offs vs. Keyveil |
+| --- | --- | --- |
+| **Keyveil** | Self-hosted, single-binary (~4.7 MB) HTTP/HTTPS credential-injecting proxy for **LiteLLM, CI jobs, and AI agents**, especially on GCP / Cloud Run / Kubernetes / Docker | HTTP/HTTPS only (no raw Postgres/Oracle/SSH wire protocols); GCP SA OIDC + virtual keys (not multi-cloud SPIFFE/AWS/Azure attestation yet); RPM limits are not LLM dollar budgets |
+| **Aembit** | Enterprise workload-IAM control plane with multi-cloud attestation (AWS/Azure/GCP/K8s/GitHub/SPIFFE), centralized compliance UI, and non-HTTP protocols (databases, Snowflake, SSH) | Commercial SaaS / heavier multi-component footprint; pick **Aembit** if you need managed multi-cloud workload attestation or database wire-protocol injection |
+| **HashiCorp Vault Agent / Agent Vault** | Orgs already operating HashiCorp Vault that want dynamic short-lived DB leases, PKI certs, or templated secret files | Vault Agent typically renders secrets to a shared tmpfs/file that the app process still reads; Keyveil keeps the real credential out of the app's filesystem and memory without running a Vault cluster |
+| **Envoy (`credential_injector` / `ext_authz`)** | Teams already running Envoy/Istio everywhere who want one L7 mesh proxy for mTLS, retries, circuit breaking, and credential injection | Requires managing Envoy/xDS/SDS/Wasm/Lua plumbing; Keyveil trades general mesh breadth for one auditable YAML file with native GCP Secret Manager, OAuth2 `client_credentials`, response-header/error scrubbing, and `keyveil check --strict` out of the box |
 
 ---
 
-## 60-Second Quickstart
+## Security, Trust Boundaries & Operations
 
-### Install — Prebuilt Binary or Docker Image (`ghcr.io`)
-
-```bash
-# Multi-arch FROM scratch Docker image (~10 MB, linux/amd64 + linux/arm64)
-docker run --rm -p 8080:8080 ghcr.io/echaouchna/keyveil:latest serve --ui --admin
-
-# With opt-in Postgres envelope-encrypted vault (pg://)
-docker run --rm -p 8080:8080 ghcr.io/echaouchna/keyveil:latest-postgres serve -c /etc/keyveil/keyveil.yaml
-```
-
-Or download a static binary (Linux `x86_64`/`aarch64` musl & macOS Apple Silicon/Intel, with `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/echaouchna/keyveil/releases/latest).
-
-### Option A — Zero-Config with Passkey Admin UI (30 seconds)
-
-Every config field is optional, and the Home Page UI, Admin UI, persistence, and secret writes are all **strictly opt-in**:
-
-```bash
-# Start with zero config file, opt-in UI + Passkey Admin + atomic local file store (no DB!)
-keyveil serve --ui --admin --admin-file ./keyveil-state.json
-```
-
-Keyveil prints a one-time Passkey setup link to stdout. Open it, tap **Touch ID / Face ID / YubiKey**, add your first backend & virtual key in the browser, and export `keyveil.yaml` anytime.
-
-### Option B — GitOps / Declarative YAML (Zero UI, Zero DB)
-
-```bash
-# 1. Build compact release binary (~4.7 MB, pure Rust)
-cargo build --release
-
-# 2. Scaffold starter config + virtual key (only SHA-256 hash written to YAML)
-./target/release/keyveil init -o keyveil.yaml
-
-# 3. Validate config & secret provider connectivity
-DEMO_UPSTREAM_TOKEN="real-secret-never-shown-to-caller" \
-  ./target/release/keyveil check -c keyveil.yaml --test-secrets
-
-# 4. Run
-DEMO_UPSTREAM_TOKEN="real-secret-never-shown-to-caller" \
-  ./target/release/keyveil serve -c keyveil.yaml
-```
-
-```bash
-# Pure Magic routing: caller only sends the virtual key (no URL prefix needed!)
-curl -H "Authorization: Bearer kvk_..." http://localhost:8080/headers
-```
-
----
-
-## Key Features
-
-| Category | Capabilities |
-| --- | --- |
-| **Caller Auth** | Virtual keys (`kvk_...`, constant-time SHA-256) · GCP Service Account OIDC JWT (`RS256` JWKS verification, `X-Serverless-Authorization` support) · Instant soft-disable (`enabled: false`) & UTC expiry (`expires_at`) |
-| **Magic Routing** | Pure Magic 1-to-1 (zero URL changes) · Subdomain/Host · Custom `path_prefix` · `/s/<service>` · `X-Keyveil-Service` · `default_service` |
-| **Secret Providers** | `gcp://` (pure-Rust GCP Secret Manager REST v1: Cloud Run Metadata Server, SA JSON key, gcloud ADC) · `env://` · `file://` · `static://` (dev) |
-| **Injection Modes** | `bearer` · `header` (with prefix) · `basic` · `query` · `oauth2_client_credentials` (Microsoft Graph, SharePoint, Salesforce, SAP OData, Okta) |
-| **Security** | Zeroized secret wrappers (`zeroize`) · Anti-SSRF allowlist · Path traversal & double-encoding rejection · All-status response header scrubbing & opt-in `3xx` rejection · `4xx`/`5xx` error-body scrubbing · Request/response-body idle timeouts · Method + allow/deny path globs · Request size caps · Per-caller RPM limits |
-| **Supply Chain** | Locked `Cargo.lock` builds (`--locked`) · `cargo-audit` RustSec scan · SHA-pinned CI actions · SPDX 2.3 SBOM & SLSA provenance attestations (`gh attestation verify`) |
-
-### LiteLLM <-> Google Gemini (`x-goog-api-key`) Recipe
-
-LiteLLM's native Gemini provider authenticates using `x-goog-api-key`. See [`examples/keyveil.litellm-gemini.yaml`](examples/keyveil.litellm-gemini.yaml) for a turnkey, narrowly scoped configuration that:
-- Accepts LiteLLM's virtual key from `x-goog-api-key` (`security.virtual_key_headers: ["x-goog-api-key"]`), strips it, and injects the real Gemini API key into `x-goog-api-key`.
-- Rejects unexpected upstream `3xx` redirects (`reject_upstream_redirects: true`), scrubs echoed secrets from all response headers and `4xx`/`5xx` error bodies, and preserves active SSE streams (`streamGenerateContent?alt=sse`) while aborting stalled streams via `response_body_idle_timeout_secs`.
-- Scopes access to `generateContent`, `streamGenerateContent`, `embedContent`, `countTokens`, and model listing while explicitly denying `tunedModels`, `files`, `cachedContents`, and `corpora`.
-
-See [`docs/security.md`](docs/security.md) for the **Threat Model, Trust Boundaries & Non-Goals** and [`docs/deployment-profiles-and-runbook.md`](docs/deployment-profiles-and-runbook.md) for **Same-Host vs. Separate-Host Deployment Profiles**, **Multi-Replica Revocation Semantics**, **HTTP RPM vs. LLM Spend Budgets**, the **LiteLLM -> Keyveil -> Gemini Migration Runbook**, and **Release / Provenance Verification**.
-
-Validate production configs with the opt-in strict policy check (`keyveil check --strict -c examples/keyveil.litellm-gemini.yaml`), and inspect any running build's source revision via `keyveil --version` or `GET /_keyveil/version` (exposes build metadata only, never config or secrets).
-| **Operations** | Opt-in Home Page UI (`/_keyveil`) · Opt-in Passkey Admin UI (`/_keyveil/admin`, pure-Rust WebAuthn ES256/RS256) · Opt-in write-only secret rotation · Opt-in persistence (`memory`, `file`, `gcp_secret_manager`, or `--features db` embedded `redb`) · Draft-07 JSON Schema · Prometheus metrics · `SIGHUP` reload · Graceful `SIGTERM` drain |
+- **Explicit Threat Model & Non-Goals:** [`docs/security.md`](docs/security.md) documents what Keyveil enforces (all-status response-header scrubbing, `4xx`/`5xx` error-body scrubbing, opt-in `3xx` redirect rejection, RFC 9113 HTTP/2 authority handling, request/response idle timeouts, locked supply chain) **and** what it does not prevent (untrusted upstreams echoing secrets in `200 OK` bodies/SSE streams, host/admin compromise, userspace zeroization boundaries, and LLM token/dollar spend caps).
+- **Deployment Profiles & Migration Runbook:** [`docs/deployment-profiles-and-runbook.md`](docs/deployment-profiles-and-runbook.md) compares **Same-Host/Sidecar (Profile A)** vs. **Separate-Host/Separate-Identity (Profile B)**, explains exact multi-replica revocation timing, maps which controls still apply if LiteLLM itself is compromised, provides the step-by-step zero-secret-leak **LiteLLM -> Keyveil -> Gemini migration & rotation runbook**, and shows how to verify build revisions (`keyveil --version`, `GET /_keyveil/version`, `SHA256SUMS.txt`, SPDX 2.3 SBOM, and `gh attestation verify`).
+- **Additional Docs:** [Supported Backends](docs/backends.md) · [Configuration Reference](docs/configuration.md) · [Deploy Anywhere (Docker / Cloud Run / Kubernetes)](docs/deployment.md)
 
 ---
 
 ## CLI Reference
 
 ```bash
-keyveil init   [-o keyveil.yaml] [--force]                    # Scaffold config + fresh virtual key
-keyveil keygen [--prefix kvk] [--name alice] [--json]         # Generate virtual key + SHA-256 hash
-keyveil check  [-c keyveil.yaml] [--test-secrets]             # Validate config & test secret access
+keyveil --version                                             # Print version, git_sha, and compiled features
+keyveil init   [-o keyveil.yaml] [--force]                    # Scaffold starter config + fresh virtual key
+keyveil keygen [--prefix kvk] [--name litellm] [--json]       # Generate virtual key + SHA-256 hash
+keyveil check  [-c keyveil.yaml] [--strict] [--test-secrets]  # Validate config, strict policy audit & secret access
 keyveil schema [--out schema/keyveil.schema.json]             # Export JSON Schema for IDEs & CI
 keyveil export [-c keyveil.yaml]                              # Print clean schema-annotated YAML
 keyveil serve  [-c keyveil.yaml] [--ui] [--admin] [--admin-file state.json] [--allow-secret-writes]
@@ -258,15 +204,6 @@ keyveil serve  [-c keyveil.yaml] [--ui] [--admin] [--admin-file state.json] [--a
 
 ---
 
-## Documentation
-
-- **[Configuration Reference](docs/configuration.md)** — Full YAML guide, routing precedence, per-caller overrides, opt-in Passkey Admin & stores, IDE JSON Schema setup.
-- **[Backend Integration Recipes](docs/backends.md)** — Microsoft Graph, SharePoint, Salesforce, SAP OData, Oracle ORDS, OpenAI, Anthropic, GitLab, and notes on raw database protocols.
-- **[Security Architecture](docs/security.md)** — Threat model, 13 defense-in-depth invariants, production hardening checklist.
-- **[Deployment Guide](docs/deployment.md)** — Local, Docker (`FROM scratch`), Google Cloud Run, Kubernetes / GKE, `SIGHUP` zero-downtime reload.
-
----
-
 ## License
 
-[MIT](LICENSE)
+MIT — see [LICENSE](LICENSE).

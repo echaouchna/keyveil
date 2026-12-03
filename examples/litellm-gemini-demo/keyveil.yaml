@@ -1,0 +1,69 @@
+# Hardened Keyveil config for the 5-minute LiteLLM -> Keyveil -> Gemini demo.
+# Passes `keyveil check --strict` out of the box.
+
+version: "1"
+
+server:
+  listen: "0.0.0.0:8080"
+  connect_timeout_secs: 10
+  header_read_timeout_secs: 15
+  request_body_timeout_secs: 30
+  request_timeout_secs: 60
+  response_body_idle_timeout_secs: 90
+  max_connections: 1024
+  log_format: json
+
+security:
+  # Authenticate LiteLLM's virtual key from Gemini's native header, strip it, then inject the real key
+  virtual_key_headers:
+    - "x-goog-api-key"
+  scrub_error_responses: true
+  scrub_response_headers: true
+  reject_upstream_redirects: true
+  strip_cookies: true
+  max_request_body_bytes: 20971520 # 20 MiB
+
+secrets:
+  cache_ttl_secs: 300
+  retry_on_401: true
+
+services:
+  gemini:
+    description: "Google Gemini Developer API (HTTP/2 over rustls, native x-goog-api-key)"
+    upstream: "https://generativelanguage.googleapis.com"
+    secret: "env://GEMINI_API_KEY"
+    inject:
+      type: header
+      name: "x-goog-api-key"
+      prefix: ""
+    reject_upstream_redirects: true
+    timeout_secs: 60
+    response_body_idle_timeout_secs: 90
+
+callers:
+  - name: "litellm-demo"
+    # Replace with the `sha256:...` output from:
+    #   docker run --rm ghcr.io/echaouchna/keyveil:latest keygen --prefix kvk_litellm --name litellm-demo
+    virtual_key_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+    # Always bound virtual-key lifetime (update to a 30-90 day date for production)
+    expires_at: "2027-06-01T00:00:00Z"
+    # HTTP request-velocity limit (RPM/burst), NOT a token or dollar spend budget
+    rate_limit:
+      requests_per_minute: 300
+      burst: 60
+    services:
+      - service: "gemini"
+        allow_methods: ["GET", "POST"]
+        allow_paths:
+          - "/v1beta/models"
+          - "/v1beta/models/*"
+          - "/v1beta/models/*:generateContent"
+          - "/v1beta/models/*:streamGenerateContent"
+          - "/v1beta/models/*:embedContent"
+          - "/v1beta/models/*:countTokens"
+        deny_paths:
+          - "/v1beta/tunedModels**"
+          - "/v1beta/files**"
+          - "/v1beta/cachedContents**"
+          - "/v1beta/corpora**"
+          - "/upload/**"

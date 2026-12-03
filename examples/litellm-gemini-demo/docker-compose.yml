@@ -1,0 +1,47 @@
+# 5-Minute Demo: LiteLLM -> Keyveil -> Google Gemini
+#
+# Notice the isolation:
+#   - `keyveil` receives GEMINI_API_KEY (never passed to `litellm`).
+#   - `litellm` receives ONLY KEYVEIL_LITELLM_VIRTUAL_KEY and talks to http://keyveil:8080.
+#   - If you run `docker compose exec litellm env`, GEMINI_API_KEY does not exist.
+
+services:
+  keyveil:
+    image: ghcr.io/echaouchna/keyveil:latest
+    command: ["serve", "-c", "/etc/keyveil/keyveil.yaml"]
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      # Real Gemini API key lives ONLY inside Keyveil (in production, use gcp:// or a 0400 secret mount)
+      GEMINI_API_KEY: ${GEMINI_API_KEY:?Set GEMINI_API_KEY in .env}
+      RUST_LOG: info
+    volumes:
+      - ./keyveil.yaml:/etc/keyveil/keyveil.yaml:ro
+    ports:
+      # Optional: exposed on loopback only so you can curl /_keyveil/version and test 403 policies directly
+      - "127.0.0.1:8080:8080"
+    networks:
+      - keyveil-internal
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    depends_on:
+      - keyveil
+    environment:
+      # LiteLLM ONLY receives Keyveil's scoped virtual key — NEVER GEMINI_API_KEY
+      KEYVEIL_LITELLM_VIRTUAL_KEY: ${KEYVEIL_LITELLM_VIRTUAL_KEY:?Set KEYVEIL_LITELLM_VIRTUAL_KEY in .env}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-litellm-local-demo}
+    volumes:
+      - ./litellm_config.yaml:/app/config.yaml:ro
+    ports:
+      - "127.0.0.1:4000:4000"
+    networks:
+      - keyveil-internal
+
+networks:
+  keyveil-internal:
+    driver: bridge

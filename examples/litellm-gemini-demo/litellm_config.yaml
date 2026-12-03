@@ -1,0 +1,9 @@
+# LiteLLM points its native Gemini provider at Keyveil instead of generativelanguage.googleapis.com
+# and authenticates with Keyveil's scoped virtual key (never the real Gemini API key).
+
+model_list:
+  - model_name: gemini-2.5-flash
+    litellm_params:
+      model: gemini/gemini-2.5-flash
+      api_base: http://keyveil:8080
+      api_key: os.environ/KEYVEIL_LITELLM_VIRTUAL_KEY

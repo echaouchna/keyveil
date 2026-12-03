@@ -286,12 +286,17 @@ callers:
         .collect();
     assert_eq!(broad_codes, vec!["broad_allow_paths"]);
 
-    // Hardened LiteLLM-Gemini example passes strict audit with ZERO warnings
-    let gemini_yaml = std::fs::read_to_string("examples/keyveil.litellm-gemini.yaml").unwrap();
-    let gemini_cfg = Config::from_yaml_str(&gemini_yaml).unwrap();
-    assert!(
-        gemini_cfg.strict_policy_warnings().is_empty(),
-        "examples/keyveil.litellm-gemini.yaml should pass --strict with 0 warnings, got: {:?}",
-        gemini_cfg.strict_policy_warnings()
-    );
+    // Hardened LiteLLM-Gemini examples pass strict audit with ZERO warnings
+    for path in [
+        "examples/keyveil.litellm-gemini.yaml",
+        "examples/litellm-gemini-demo/keyveil.yaml",
+    ] {
+        let gemini_yaml = std::fs::read_to_string(path).unwrap();
+        let gemini_cfg = Config::from_yaml_str(&gemini_yaml).unwrap();
+        assert!(
+            gemini_cfg.strict_policy_warnings().is_empty(),
+            "{path} should pass --strict with 0 warnings, got: {:?}",
+            gemini_cfg.strict_policy_warnings()
+        );
+    }
 }
