@@ -2,6 +2,13 @@
 
 All notable changes to Keyveil are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Library API for embedder-registered secret providers: `AppState::with_secret_providers`,
+  `SecretStore::from_config_with_providers` and `Config::validate_with_secret_schemes`.
+  Custom schemes cannot shadow built-in ones and are rejected unless registered; the CLI is unchanged.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

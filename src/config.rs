@@ -886,7 +886,19 @@ impl Config {
     }
 
     /// Comprehensive semantic validation to catch misconfigurations before serving traffic.
+    ///
+    /// Only the built-in secret URI schemes (see [`BUILTIN_SECRET_SCHEMES`]) are accepted.
     pub fn validate(&self) -> Result<(), KeyveilError> {
+        self.validate_with_secret_schemes(&[])
+    }
+
+    /// Like [`Config::validate`], but additionally accepts secret URIs using the given custom
+    /// schemes. Embedders pass the schemes of the custom `SecretProvider`s they registered
+    /// (e.g. `["keychain"]`); every other unknown scheme is still rejected.
+    pub fn validate_with_secret_schemes(&self, extra_schemes: &[&str]) -> Result<(), KeyveilError> {
+        for scheme in extra_schemes {
+            validate_custom_secret_scheme(scheme)?;
+        }
         if self.version != "1" {
             return Err(KeyveilError::Config(format!(
                 "unsupported config version '{}'; expected \"1\"",
@@ -924,7 +936,11 @@ impl Config {
             validate_inject(name, &svc.inject)?;
 
             if let Some(ref uri) = svc.secret {
-                validate_secret_uri(uri, self.secrets.gcp.default_project.as_deref())?;
+                validate_secret_uri_with_schemes(
+                    uri,
+                    self.secrets.gcp.default_project.as_deref(),
+                    extra_schemes,
+                )?;
                 if uri.starts_with("gcp://") {
                     uses_gcp_secrets = true;
                 }
@@ -1056,7 +1072,11 @@ impl Config {
                 // Either the binding or the service must define a secret
                 match (&binding.secret, &svc.secret) {
                     (Some(uri), _) => {
-                        validate_secret_uri(uri, self.secrets.gcp.default_project.as_deref())?;
+                        validate_secret_uri_with_schemes(
+                            uri,
+                            self.secrets.gcp.default_project.as_deref(),
+                            extra_schemes,
+                        )?;
                         if uri.starts_with("gcp://") {
                             uses_gcp_secrets = true;
                         }
@@ -1498,10 +1518,61 @@ pub fn validate_sha256_hash(caller: &str, raw: &str) -> Result<String, KeyveilEr
     Ok(format!("sha256:{}", hex_part.to_ascii_lowercase()))
 }
 
+/// Secret URI schemes implemented by Keyveil itself. Custom providers can never claim these.
+pub const BUILTIN_SECRET_SCHEMES: &[&str] = &["gcp", "pg", "env", "file", "static"];
+
+/// Check that a custom secret scheme is well-formed (`[a-z][a-z0-9-]{0,31}`) and does not
+/// shadow a built-in scheme, so a custom provider can never intercept `gcp://`, `file://`, etc.
+pub fn validate_custom_secret_scheme(scheme: &str) -> Result<(), KeyveilError> {
+    let well_formed = !scheme.is_empty()
+        && scheme.len() <= 32
+        && scheme.starts_with(|c: char| c.is_ascii_lowercase())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !well_formed {
+        return Err(KeyveilError::Config(format!(
+            "invalid custom secret scheme '{scheme}': use 1-32 lowercase ASCII letters, digits or '-', starting with a letter"
+        )));
+    }
+    if BUILTIN_SECRET_SCHEMES.contains(&scheme) {
+        return Err(KeyveilError::Config(format!(
+            "custom secret scheme '{scheme}' conflicts with a built-in scheme"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a secret URI against the built-in schemes only.
 pub fn validate_secret_uri(
     uri: &str,
     default_gcp_project: Option<&str>,
 ) -> Result<(), KeyveilError> {
+    validate_secret_uri_with_schemes(uri, default_gcp_project, &[])
+}
+
+/// Validate a secret URI against the built-in schemes plus the given custom schemes.
+/// A custom-scheme reference must be non-empty and free of whitespace and control characters.
+pub fn validate_secret_uri_with_schemes(
+    uri: &str,
+    default_gcp_project: Option<&str>,
+    extra_schemes: &[&str],
+) -> Result<(), KeyveilError> {
+    if let Some((scheme, reference)) = uri.split_once("://") {
+        if !BUILTIN_SECRET_SCHEMES.contains(&scheme) && extra_schemes.contains(&scheme) {
+            if reference.is_empty()
+                || reference.len() > 512
+                || reference
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(KeyveilError::Config(format!(
+                    "invalid {scheme}:// secret reference: must be 1-512 characters without whitespace or control characters"
+                )));
+            }
+            return Ok(());
+        }
+    }
     if let Some(rest) = uri.strip_prefix("gcp://") {
         if rest.is_empty() {
             return Err(KeyveilError::Config("empty gcp:// secret URI".to_string()));

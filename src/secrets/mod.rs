@@ -92,6 +92,32 @@ impl SecretStore {
         }
     }
 
+    /// Build a `SecretStore` with the built-in providers plus the given custom providers.
+    ///
+    /// Each custom provider must use a well-formed scheme that is not built in (see
+    /// [`crate::config::validate_custom_secret_scheme`]) and not already used by another custom
+    /// provider. This lets embedders (e.g. a desktop app backed by the OS keychain) add a secret
+    /// source without being able to replace or intercept `gcp://`, `file://`, `env://`, etc.
+    pub fn from_config_with_providers(
+        cfg: &SecretsConfig,
+        metrics: Arc<Metrics>,
+        custom: &[Arc<dyn SecretProvider>],
+    ) -> Result<Self, KeyveilError> {
+        let mut store = Self::from_config(cfg, metrics);
+        let mut seen = std::collections::HashSet::new();
+        for provider in custom {
+            let scheme = provider.scheme();
+            crate::config::validate_custom_secret_scheme(scheme)?;
+            if !seen.insert(scheme) {
+                return Err(KeyveilError::Config(format!(
+                    "duplicate custom secret provider for scheme '{scheme}'"
+                )));
+            }
+            store.providers.insert(scheme, Arc::clone(provider));
+        }
+        Ok(store)
+    }
+
     /// Register a custom `SecretProvider` (useful for tests or extending Keyveil as a library).
     pub fn register_provider(&mut self, provider: Arc<dyn SecretProvider>) {
         self.providers.insert(provider.scheme(), provider);
