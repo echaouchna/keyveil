@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod auth;
+pub mod build_info;
 pub mod config;
 pub mod error;
 pub mod http_client;

@@ -75,6 +75,9 @@ async-trait = "0.1"
 rsa = "0.10"
 getrandom = { version = "0.4", features = ["sys_rng"] }
 tempfile = "3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+h2 = "0.4"
+rcgen = "0.13"
 
 [profile.dev]
 debug = 0

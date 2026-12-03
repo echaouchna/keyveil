@@ -25,6 +25,7 @@ use url::Url;
 
 use crate::admin::AdminController;
 use crate::auth::{AuthMethod, Authenticator};
+use crate::build_info::build_info;
 use crate::config::{Config, InjectConfig};
 use crate::error::{KeyveilError, ProxyError};
 use crate::http_client::{build_http_client, ensure_crypto_provider, HttpClient};
@@ -132,6 +133,17 @@ impl RuntimeState {
             );
         }
 
+        let http_client =
+            build_http_client(Duration::from_secs(config.server.connect_timeout_secs));
+        Self::from_config_with_client(config, metrics, http_client)
+    }
+
+    pub fn from_config_with_client(
+        config: Config,
+        metrics: Arc<Metrics>,
+        http_client: HttpClient,
+    ) -> Result<Self, KeyveilError> {
+        config.validate()?;
         let authenticator = Authenticator::new(
             config.callers.clone(),
             config.oidc.clone(),
@@ -143,8 +155,6 @@ impl RuntimeState {
             Duration::from_secs(config.secrets.refresh_cooldown_secs),
         );
         let rate_limiter = RateLimiter::from_callers(&config.callers);
-        let http_client =
-            build_http_client(Duration::from_secs(config.server.connect_timeout_secs));
         let schema_json = Config::json_schema_string()?;
 
         Ok(Self {
@@ -183,6 +193,21 @@ impl AppState {
             runtime: Arc::new(RwLock::new(rt)),
             metrics,
             admin,
+        })
+    }
+
+    /// Build `AppState` with a custom `HttpClient` (e.g. offline TLS/HTTP2 tests with a local test CA).
+    pub fn with_http_client(config: Config, http_client: HttpClient) -> Result<Self, KeyveilError> {
+        let metrics = Arc::new(Metrics::new());
+        let rt = Arc::new(RuntimeState::from_config_with_client(
+            config,
+            Arc::clone(&metrics),
+            http_client,
+        )?);
+        Ok(Self {
+            runtime: Arc::new(RwLock::new(rt)),
+            metrics,
+            admin: None,
         })
     }
 
@@ -350,10 +375,16 @@ fn handle_internal_route(rt: &RuntimeState, method: &Method, path: &str) -> Resp
 
     match path {
         "/_keyveil/healthz" => json_response(StatusCode::OK, r#"{"status":"ok"}"#),
+        "/_keyveil/version" => {
+            let body = serde_json::to_string(&build_info()).unwrap_or_else(|_| "{}".to_string());
+            json_response(StatusCode::OK, &body)
+        }
         "/_keyveil/readyz" => {
+            let info = build_info();
             let body = serde_json::json!({
                 "status": "ready",
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": info.version,
+                "git_sha": info.git_sha,
                 "services": rt.config.services.len(),
                 "callers": rt.config.callers.len(),
             });
@@ -700,13 +731,11 @@ async fn dispatch_upstream(
 ) -> Result<Response<Incoming>, ProxyError> {
     let target_url =
         build_upstream_url(upstream_base, upstream_path, incoming_query, inject, secret)?;
-    let authority = target_url
-        .host_str()
-        .map(|h| match target_url.port() {
-            Some(p) => format!("{h}:{p}"),
-            None => h.to_string(),
-        })
-        .ok_or_else(|| ProxyError::UpstreamError("upstream URL missing host".to_string()))?;
+    if target_url.host_str().is_none() {
+        return Err(ProxyError::UpstreamError(
+            "upstream URL missing host".to_string(),
+        ));
+    }
 
     let uri: Uri = target_url
         .as_str()
@@ -718,23 +747,22 @@ async fn dispatch_upstream(
         .headers_mut()
         .ok_or_else(|| ProxyError::UpstreamError("failed to access request headers".to_string()))?;
 
-    // Copy safe headers (strip hop-by-hop, incoming virtual creds, host, cookies)
+    // Copy safe headers (strip hop-by-hop, incoming virtual creds, inbound Host, cookies).
+    // Do NOT manually insert `Host`: Hyper derives HTTP/1.1 `Host` and HTTP/2 `:authority`
+    // solely from the configured upstream URI, avoiding HTTP/2 PROTOCOL_ERROR on strict
+    // servers such as Google Front End (generativelanguage.googleapis.com).
     copy_sanitized_request_headers(incoming_headers, headers, &rt.config.security);
 
-    // Set canonical upstream Host
-    headers.insert(
-        http::header::HOST,
-        HeaderValue::from_str(&authority)
-            .map_err(|e| ProxyError::UpstreamError(format!("invalid upstream host header: {e}")))?,
-    );
-
-    // Apply static service headers first (so secret injection can never be overridden by static headers)
+    // Apply static service headers first (so secret injection can never be overridden by static headers).
+    // Defense-in-depth: never allow static_headers to reintroduce `Host`.
     for (k, v) in static_headers {
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.as_bytes()),
             HeaderValue::from_str(v),
         ) {
-            headers.insert(name, val);
+            if name != http::header::HOST {
+                headers.insert(name, val);
+            }
         }
     }
 

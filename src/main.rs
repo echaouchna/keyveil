@@ -8,6 +8,7 @@ use tracing_subscriber::EnvFilter;
 
 use keyveil::admin::AdminController;
 use keyveil::auth::generate_virtual_key;
+use keyveil::build_info::{BUILD_FEATURES, BUILD_GIT_SHA, BUILD_VERSION};
 use keyveil::config::{AdminStoreConfig, Config, LogFormat};
 use keyveil::error::KeyveilError;
 use keyveil::http_client::ensure_crypto_provider;
@@ -19,7 +20,7 @@ use keyveil::secrets::SecretStore;
 #[derive(Parser)]
 #[command(
     name = "keyveil",
-    version,
+    version = concat!(env!("CARGO_PKG_VERSION"), " (rev ", env!("KEYVEIL_GIT_SHA"), ", features: ", env!("KEYVEIL_FEATURES"), ")"),
     about = "Secret-blind credential-injecting reverse proxy",
     long_about = "Keyveil hides real API secrets behind virtual keys and cloud service accounts.\nSingle binary, zero external database, runs anywhere (local, Docker, Cloud Run, Kubernetes)."
 )]
@@ -81,6 +82,12 @@ enum Commands {
         /// Also attempt to fetch every configured secret URI to verify provider connectivity.
         #[arg(long)]
         test_secrets: bool,
+
+        /// Opt-in strict security policy audit: fail if non-expiring virtual keys, overly broad
+        /// method/path permissions, missing rate limits, plaintext http:// upstreams, static://
+        /// secrets, or unblocked 3xx redirects are present.
+        #[arg(long)]
+        strict: bool,
     },
 
     /// Print or write the JSON Schema for `keyveil.yaml` (for IDE autocomplete & CI validation).
@@ -130,7 +137,8 @@ async fn main() -> ExitCode {
         Commands::Check {
             config,
             test_secrets,
-        } => cmd_check(config, test_secrets).await,
+            strict,
+        } => cmd_check(config, test_secrets, strict).await,
         Commands::Schema { out } => cmd_schema(out),
         Commands::Init { out, force } => cmd_init(out, force),
         Commands::Export { config } => cmd_export(config),
@@ -228,7 +236,9 @@ async fn cmd_serve(
     let state = AppState::with_admin(final_config, admin_ctrl)?;
 
     info!(
-        version = env!("CARGO_PKG_VERSION"),
+        version = BUILD_VERSION,
+        git_sha = BUILD_GIT_SHA,
+        features = BUILD_FEATURES,
         listen = %local_addr,
         config = %loaded_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "<defaults>".to_string()),
         services = services_count,
@@ -310,7 +320,11 @@ fn cmd_keygen(prefix: String, name: String, json: bool) -> Result<(), KeyveilErr
     Ok(())
 }
 
-async fn cmd_check(config_path: PathBuf, test_secrets: bool) -> Result<(), KeyveilError> {
+async fn cmd_check(
+    config_path: PathBuf,
+    test_secrets: bool,
+    strict: bool,
+) -> Result<(), KeyveilError> {
     let config = Config::from_file(&config_path)?;
     println!(
         "OK: '{}' is valid ({} service(s), {} caller(s), version {})",
@@ -319,6 +333,23 @@ async fn cmd_check(config_path: PathBuf, test_secrets: bool) -> Result<(), Keyve
         config.callers.len(),
         config.version
     );
+
+    if strict {
+        let findings = config.strict_policy_warnings();
+        if findings.is_empty() {
+            println!("STRICT POLICY: passed (0 warnings)");
+        } else {
+            eprintln!("STRICT POLICY: {} warning(s) found:", findings.len());
+            for (idx, f) in findings.iter().enumerate() {
+                eprintln!("  {}. [{}] {} — {}", idx + 1, f.code, f.subject, f.message);
+                eprintln!("     Fix: {}", f.fix);
+            }
+            return Err(KeyveilError::Config(format!(
+                "strict policy check failed with {} warning(s)",
+                findings.len()
+            )));
+        }
+    }
 
     if test_secrets {
         let uris = config.all_secret_uris();

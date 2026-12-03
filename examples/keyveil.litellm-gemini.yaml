@@ -63,6 +63,8 @@ callers:
   - name: "litellm-gateway"
     # Generate with: keyveil keygen --prefix kvk_litellm
     virtual_key_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+    # Always bound virtual key lifetime (e.g. 30-90 days) and rotate before expiry
+    expires_at: "2027-06-01T00:00:00Z"
     # Request-rate protection (RPM/burst), NOT an LLM token or spend budget
     rate_limit:
       requests_per_minute: 600

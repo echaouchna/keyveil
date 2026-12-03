@@ -941,6 +941,13 @@ impl Config {
                     "service '{name}' timeout overrides must be greater than 0"
                 )));
             }
+            for hdr_name in svc.static_headers.keys() {
+                if hdr_name.eq_ignore_ascii_case("host") {
+                    return Err(KeyveilError::Config(format!(
+                        "service '{name}' static_headers must not set 'Host'; outbound authority is derived solely from the configured upstream URI"
+                    )));
+                }
+            }
             if let Some(ref prefix) = svc.path_prefix {
                 if !prefix.starts_with('/') || prefix == "/" || prefix.starts_with("/_keyveil") {
                     return Err(KeyveilError::Config(format!(
@@ -1216,6 +1223,158 @@ impl Config {
         list.sort();
         list
     }
+
+    /// Opt-in strict security policy audit (`keyveil check --strict`).
+    ///
+    /// Keeps existing configurations backward-compatible while flagging practices that widen the
+    /// blast radius of a stolen virtual key or misconfigured upstream:
+    /// - Non-expiring virtual keys (`expires_at` missing)
+    /// - Missing per-caller HTTP request rate limits (`rate_limit` missing)
+    /// - Unrestricted methods (`allow_methods` empty)
+    /// - Missing or overly broad path allowlists (`allow_paths` empty or matching `/**`, `/*`, `**`, `*`)
+    /// - Non-TLS `http://` upstreams, `static://` secrets, or allowed upstream `3xx` redirects
+    pub fn strict_policy_warnings(&self) -> Vec<StrictPolicyFinding> {
+        let mut findings = Vec::new();
+
+        for (svc_name, svc) in &self.services {
+            if svc.upstream.starts_with("http://") {
+                findings.push(StrictPolicyFinding {
+                    code: "insecure_http_upstream",
+                    subject: format!("service:{svc_name}"),
+                    message: format!(
+                        "upstream '{}' uses plaintext http:// instead of https://",
+                        svc.upstream
+                    ),
+                    fix: format!(
+                        "Change services.{svc_name}.upstream to an https:// URL so injected credentials are TLS-encrypted in transit."
+                    ),
+                });
+            }
+            if svc
+                .secret
+                .as_deref()
+                .is_some_and(|s| s.starts_with("static://"))
+            {
+                findings.push(StrictPolicyFinding {
+                    code: "static_secret",
+                    subject: format!("service:{svc_name}"),
+                    message: "uses a static:// inline secret".to_string(),
+                    fix: format!(
+                        "Replace services.{svc_name}.secret with gcp://<secret>, pg://<secret>, file://..., or env://..."
+                    ),
+                });
+            }
+            let rejects_redirects = svc
+                .reject_upstream_redirects
+                .unwrap_or(self.security.reject_upstream_redirects);
+            if !rejects_redirects {
+                findings.push(StrictPolicyFinding {
+                    code: "redirects_allowed",
+                    subject: format!("service:{svc_name}"),
+                    message: "upstream 3xx redirects are forwarded rather than rejected".to_string(),
+                    fix: format!(
+                        "Set security.reject_upstream_redirects: true (or services.{svc_name}.reject_upstream_redirects: true)."
+                    ),
+                });
+            }
+        }
+
+        for caller in &self.callers {
+            if !caller.enabled {
+                continue;
+            }
+            if caller.virtual_key_hash.is_some() && caller.expires_at.is_none() {
+                findings.push(StrictPolicyFinding {
+                    code: "non_expiring_virtual_key",
+                    subject: format!("caller:{}", caller.name),
+                    message: "virtual key has no expires_at timestamp".to_string(),
+                    fix: format!(
+                        "Add `expires_at: \"YYYY-MM-DDTHH:MM:SSZ\"` (e.g. a 30-90 day rotation window) on caller '{}'.",
+                        caller.name
+                    ),
+                });
+            }
+            if caller.rate_limit.is_none() {
+                findings.push(StrictPolicyFinding {
+                    code: "missing_rate_limit",
+                    subject: format!("caller:{}", caller.name),
+                    message: "no HTTP request rate_limit configured".to_string(),
+                    fix: format!(
+                        "Add `rate_limit: {{ requests_per_minute: 600, burst: 100 }}` on caller '{}' (limits request velocity; pair with LiteLLM/provider quotas for LLM spend budgets).",
+                        caller.name
+                    ),
+                });
+            }
+            for binding in &caller.services {
+                if binding
+                    .secret
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("static://"))
+                {
+                    findings.push(StrictPolicyFinding {
+                        code: "static_secret",
+                        subject: format!("caller:{}/service:{}", caller.name, binding.service),
+                        message: "caller binding overrides secret with static://".to_string(),
+                        fix: "Use gcp://, pg://, file://, or env:// instead of static://."
+                            .to_string(),
+                    });
+                }
+                if binding.allow_methods.is_empty() {
+                    findings.push(StrictPolicyFinding {
+                        code: "unrestricted_methods",
+                        subject: format!("caller:{}/service:{}", caller.name, binding.service),
+                        message: "allow_methods is empty (every HTTP method including DELETE/PUT is allowed)".to_string(),
+                        fix: format!(
+                            "Set explicit `allow_methods: [\"GET\", \"POST\"]` on caller '{}' binding '{}'.",
+                            caller.name, binding.service
+                        ),
+                    });
+                }
+                if binding.allow_paths.is_empty() {
+                    findings.push(StrictPolicyFinding {
+                        code: "unrestricted_paths",
+                        subject: format!("caller:{}/service:{}", caller.name, binding.service),
+                        message: "allow_paths is empty (every upstream path is allowed)".to_string(),
+                        fix: format!(
+                            "Add narrow `allow_paths` patterns (e.g. [\"/v1beta/models/*:generateContent\"]) on caller '{}' binding '{}'.",
+                            caller.name, binding.service
+                        ),
+                    });
+                } else if binding.allow_paths.iter().any(|p| is_overly_broad_path(p)) {
+                    findings.push(StrictPolicyFinding {
+                        code: "broad_allow_paths",
+                        subject: format!("caller:{}/service:{}", caller.name, binding.service),
+                        message: format!(
+                            "allow_paths contains an overly broad wildcard ({:?})",
+                            binding.allow_paths
+                        ),
+                        fix: format!(
+                            "Replace wildcard root globs (/**, /*, **, *) with specific endpoint patterns on caller '{}' binding '{}'.",
+                            caller.name, binding.service
+                        ),
+                    });
+                }
+            }
+        }
+
+        findings
+    }
+}
+
+/// Actionable finding returned by `Config::strict_policy_warnings()` (`keyveil check --strict`).
+#[derive(Debug, Clone, Serialize)]
+pub struct StrictPolicyFinding {
+    pub code: &'static str,
+    pub subject: String,
+    pub message: String,
+    pub fix: String,
+}
+
+fn is_overly_broad_path(pattern: &str) -> bool {
+    matches!(
+        pattern.trim(),
+        "*" | "**" | "/*" | "/**" | "/v1/**" | "/v1beta/**"
+    )
 }
 
 fn validate_service_name(name: &str) -> Result<(), KeyveilError> {

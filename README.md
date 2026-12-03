@@ -238,7 +238,9 @@ LiteLLM's native Gemini provider authenticates using `x-goog-api-key`. See [`exa
 - Rejects unexpected upstream `3xx` redirects (`reject_upstream_redirects: true`), scrubs echoed secrets from all response headers and `4xx`/`5xx` error bodies, and preserves active SSE streams (`streamGenerateContent?alt=sse`) while aborting stalled streams via `response_body_idle_timeout_secs`.
 - Scopes access to `generateContent`, `streamGenerateContent`, `embedContent`, `countTokens`, and model listing while explicitly denying `tunedModels`, `files`, `cachedContents`, and `corpora`.
 
-See [`docs/security.md`](docs/security.md) for the complete **Threat Model, Trust Boundaries & Non-Goals** (including trusted-upstream assumptions, userspace zeroization limits, and why HTTP RPM limits are separate from LLM token/spend budgets) and **Migration Notes**.
+See [`docs/security.md`](docs/security.md) for the **Threat Model, Trust Boundaries & Non-Goals** and [`docs/deployment-profiles-and-runbook.md`](docs/deployment-profiles-and-runbook.md) for **Same-Host vs. Separate-Host Deployment Profiles**, **Multi-Replica Revocation Semantics**, **HTTP RPM vs. LLM Spend Budgets**, the **LiteLLM -> Keyveil -> Gemini Migration Runbook**, and **Release / Provenance Verification**.
+
+Validate production configs with the opt-in strict policy check (`keyveil check --strict -c examples/keyveil.litellm-gemini.yaml`), and inspect any running build's source revision via `keyveil --version` or `GET /_keyveil/version` (exposes build metadata only, never config or secrets).
 | **Operations** | Opt-in Home Page UI (`/_keyveil`) · Opt-in Passkey Admin UI (`/_keyveil/admin`, pure-Rust WebAuthn ES256/RS256) · Opt-in write-only secret rotation · Opt-in persistence (`memory`, `file`, `gcp_secret_manager`, or `--features db` embedded `redb`) · Draft-07 JSON Schema · Prometheus metrics · `SIGHUP` reload · Graceful `SIGTERM` drain |
 
 ---
