@@ -4,7 +4,9 @@
 
 ## Bug Fixes
 
-- **Fix HTTP/2 `PROTOCOL_ERROR` with strict upstreams (Google Gemini / Google Front End):** Removed explicit `Host` header insertion in `dispatch_upstream` and prevented `static_headers` from overriding `Host`. Keyveil now strips inbound `Host` and lets Hyper generate HTTP/1.1 `Host` and HTTP/2 `:authority` solely from the configured upstream URI, while preserving HTTP/2 and full `rustls` TLS verification. Added offline regression tests against a strict TLS+ALPN `h2` upstream and an HTTP/1.1 upstream covering non-default ports, ordinary POSTs, and incremental SSE streaming.
+- **Fix HTTP/2 `PROTOCOL_ERROR` with strict upstreams (Google Gemini / Google Front End):** Removed explicit `Host` header insertion in `dispatch_upstream` and prevented both `static_headers` and `inject.type: header` (at service level and caller overrides, case-insensitively) from setting `Host`. Keyveil strips inbound `Host` and lets Hyper generate HTTP/1.1 `Host` and HTTP/2 `:authority` solely from the configured upstream URI, while preserving HTTP/2 and full `rustls` TLS verification. Added offline regression tests against a strict TLS+ALPN `h2` upstream and an HTTP/1.1 upstream covering non-default ports, ordinary POSTs, and incremental SSE streaming.
+- **Fix `SIGHUP` behavior with Admin `StateStore`:** Prevented `SIGHUP` from overwriting Admin-persisted services/callers with stale local YAML when `admin.enabled: true` (logs explicit guidance to restart/recreate replicas instead).
+- **Fix LiteLLM demo `api_base` path:** Added `/v1beta` to `api_base` (`http://keyveil:8080/v1beta`) in `examples/litellm-gemini-demo/litellm_config.yaml` and docs, and added a real LiteLLM container E2E test plus a Docker single-file bind-mount rotation E2E test to CI.
 
 ## Security & Reliability Hardening
 
@@ -29,7 +31,8 @@
 
 ## Compatibility & Migration Notes
 
-- **`static_headers` containing `Host`:** Now rejected at configuration validation time (`Config::validate`) because outbound authority is derived strictly from the configured upstream URI. Remove any `Host` entry from `services.<name>.static_headers`.
+- **`static_headers` or `inject.type: header` containing `Host`:** Now rejected case-insensitively at configuration validation time (`Config::validate`, both service-level and caller overrides) and guarded in `inject_secret_header` because outbound authority is derived strictly from the configured upstream URI.
+- **Recommended version tag:** Publish as a **new immutable tag (`v0.2.0`)** rather than reusing/moving `v0.1.0`, and pin Dokploy/Docker Compose to the verified `ghcr.io/echaouchna/keyveil@sha256:...` digest after checking `org.opencontainers.image.revision` and `GET /_keyveil/version`. See [`docs/docker-dokploy-rotation-runbook.md`](docker-dokploy-rotation-runbook.md).
 - **`security.scrub_response_headers` (default `true`):** Scrubs echoed secrets from response headers across `2xx`–`5xx`.
 - **`server.request_body_timeout_secs` (default `30`):** Slow request-body uploads exceeding 30s now return `408 Request Timeout` (override per service if needed).
 - **`server.response_body_idle_timeout_secs` (defaults to `request_timeout_secs`):** Stalled streaming responses now abort after the idle deadline; active SSE streams with periodic chunks/heartbeats are unaffected.

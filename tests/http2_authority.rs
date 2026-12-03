@@ -453,3 +453,70 @@ callers:
         );
     }
 }
+
+#[test]
+fn inject_header_rejects_host_case_insensitively_at_service_and_caller_override_levels() {
+    let (_, hash) = generate_virtual_key("kvk");
+
+    for bad_name in ["Host", "host", "HOST", "hOsT", " Host "] {
+        // 1. Service-level inject.type: header with name: Host
+        let svc_yaml = format!(
+            r#"
+version: "1"
+services:
+  gemini:
+    upstream: "https://generativelanguage.googleapis.com"
+    secret: "env://GEMINI_API_KEY"
+    inject:
+      type: header
+      name: "{bad_name}"
+      prefix: ""
+callers:
+  - name: litellm
+    virtual_key_hash: "{hash}"
+    services:
+      - service: gemini
+"#
+        );
+        let svc_err = Config::from_yaml_str(&svc_yaml)
+            .expect_err("service-level Host inject header must be rejected");
+        assert!(
+            svc_err
+                .to_string()
+                .contains("inject.name must not be 'Host'"),
+            "unexpected service-level error for '{bad_name}': {svc_err}"
+        );
+
+        // 2. Caller-binding inject override with name: Host
+        let caller_yaml = format!(
+            r#"
+version: "1"
+services:
+  gemini:
+    upstream: "https://generativelanguage.googleapis.com"
+    secret: "env://GEMINI_API_KEY"
+    inject:
+      type: header
+      name: "x-goog-api-key"
+      prefix: ""
+callers:
+  - name: litellm
+    virtual_key_hash: "{hash}"
+    services:
+      - service: gemini
+        inject:
+          type: header
+          name: "{bad_name}"
+          prefix: ""
+"#
+        );
+        let caller_err = Config::from_yaml_str(&caller_yaml)
+            .expect_err("caller-override Host inject header must be rejected");
+        assert!(
+            caller_err
+                .to_string()
+                .contains("inject.name must not be 'Host'"),
+            "unexpected caller-override error for '{bad_name}': {caller_err}"
+        );
+    }
+}

@@ -844,8 +844,13 @@ fn inject_secret_header(
             headers.insert(http::header::AUTHORIZATION, val);
         }
         InjectConfig::Header { name, prefix } => {
-            let hdr_name = HeaderName::from_bytes(name.as_bytes())
+            let hdr_name = HeaderName::from_bytes(name.trim().as_bytes())
                 .map_err(|_| ProxyError::SecretError(format!("invalid header name '{name}'")))?;
+            if hdr_name == http::header::HOST {
+                return Err(ProxyError::SecretError(
+                    "inject header name must not be 'Host'".to_string(),
+                ));
+            }
             let val =
                 HeaderValue::from_str(&format!("{prefix}{}", secret.expose())).map_err(|_| {
                     ProxyError::SecretError("secret contains invalid HTTP header bytes".to_string())

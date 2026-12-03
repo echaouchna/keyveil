@@ -1431,16 +1431,23 @@ fn validate_inject(service: &str, inject: &InjectConfig) -> Result<(), KeyveilEr
     match inject {
         InjectConfig::Bearer => Ok(()),
         InjectConfig::Header { name, .. } => {
-            if name.trim().is_empty() {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
                 return Err(KeyveilError::Config(format!(
                     "service '{service}': inject.name cannot be empty"
                 )));
             }
-            http::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
-                KeyveilError::Config(format!(
-                    "service '{service}': invalid inject header name '{name}'"
-                ))
-            })?;
+            let hdr_name =
+                http::header::HeaderName::from_bytes(trimmed.as_bytes()).map_err(|_| {
+                    KeyveilError::Config(format!(
+                        "service '{service}': invalid inject header name '{name}'"
+                    ))
+                })?;
+            if hdr_name == http::header::HOST {
+                return Err(KeyveilError::Config(format!(
+                    "service '{service}': inject.name must not be 'Host'; outbound authority is derived solely from the configured upstream URI"
+                )));
+            }
             Ok(())
         }
         InjectConfig::Basic { .. } => Ok(()),

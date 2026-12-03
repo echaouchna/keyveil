@@ -263,7 +263,10 @@ async fn cmd_serve(
         eprintln!("================================================================\n");
     }
 
-    // Spawn SIGHUP hot-reload watcher on Unix when backed by a config file
+    // Spawn SIGHUP hot-reload watcher on Unix when backed by a local declarative config file.
+    // Note: SIGHUP rereads ONLY the local YAML path on its currently mounted inode. When the
+    // Passkey Admin state store is enabled, SIGHUP does NOT reload shared admin state and must
+    // not overwrite Admin-managed services/callers with stale local YAML.
     #[cfg(unix)]
     if let Some(reload_path) = loaded_path {
         let reload_state = state.clone();
@@ -271,7 +274,14 @@ async fn cmd_serve(
             use tokio::signal::unix::{signal, SignalKind};
             if let Ok(mut sighup) = signal(SignalKind::hangup()) {
                 while sighup.recv().await.is_some() {
-                    info!(config = %reload_path.display(), "SIGHUP received; reloading configuration");
+                    if admin_enabled {
+                        warn!(
+                            admin_store,
+                            "SIGHUP ignored while Admin state store is enabled (SIGHUP only reloads local YAML); restart or recreate replicas to reload shared admin state"
+                        );
+                        continue;
+                    }
+                    info!(config = %reload_path.display(), "SIGHUP received; reloading local configuration file");
                     match Config::from_file(&reload_path) {
                         Ok(new_cfg) => {
                             if let Err(e) = reload_state.reload(new_cfg).await {

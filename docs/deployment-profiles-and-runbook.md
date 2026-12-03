@@ -32,16 +32,27 @@ Keyveil runs on a dedicated host, separate Kubernetes node pool, or standalone C
 
 ---
 
-## 2. Virtual-Key Revocation & Rotation Semantics
+## 2. Virtual-Key Revocation & Multi-Replica Convergence Semantics
 
-### When Revocation Takes Effect Across Running Instances
+### What Each Operation Actually Loads
 
-| Deployment Topology | How Rotation / Revocation Is Applied | When Old Virtual Keys Stop Working |
+| Trigger | What It Actually Loads | Effect on Peer Replicas |
 | --- | --- | --- |
-| **Single instance (declarative YAML)** | Update `keyveil.yaml` (replace `virtual_key_hash` or set `enabled: false`), then send `SIGHUP` | **Immediately** upon `SIGHUP` reload (`AppState::reload()` swaps config atomically; in-flight requests finish, all subsequent requests reject the old key with `401`) |
-| **Single instance (Passkey Admin UI)** | Edit caller (rotate key / disable / delete) in `/_keyveil/admin` | **Immediately** on the handling instance |
-| **Multi-replica (declarative YAML on Cloud Run / K8s)** | Deploy new Secret Manager/ConfigMap revision and roll replicas (or send `SIGHUP` to every replica) | **Per replica as each replica reloads or rolls.** Keyveil does **not** poll YAML files on disk; ensure all old replicas terminate before considering revocation complete |
-| **Multi-replica (Passkey Admin UI + Postgres / GCP SM store)** | Mutate via `/_keyveil/admin` | **Immediately** on the replica that served the Admin request; **peer replicas do not auto-poll** the state store and pick up the change only on restart/rollout or `SIGHUP` |
+| **Process startup** | Reads the local YAML config file (`-c`); if `admin.enabled: true`, loads shared `StateStore` (`file`, `gcp_secret_manager`, `db`, `postgres`) which overrides `services` & `callers` | Each replica loads the latest state when it starts |
+| **`SIGHUP`** | Rereads **only** the local YAML config file on its **currently mounted inode** when `admin.enabled: false`. Ignored with a warning when `admin.enabled: true` (does **not** reload shared Admin `StateStore`, and does **not** see host-replaced single-file Docker bind mounts!) | Affects only the signaled process — never refreshes peer replicas or shared Admin stores |
+| **Admin API mutation (`/_keyveil/admin`)** | Persists to shared `StateStore` and atomically calls `AppState::reload()` on the **handling replica only** | Peer replicas do **not** auto-poll the shared `StateStore`; they converge only on restart/recreate |
+
+### In-Flight Requests vs. New Requests
+
+- Every incoming request snapshots `Arc<RuntimeState>` at request start.
+- **New requests** arriving after `AppState::reload()` or container recreation immediately enforce the new configuration and reject revoked keys with `401 Unauthorized`.
+- **Requests already in flight** (including long-lived SSE streams) keep their snapshotted `Arc<RuntimeState>` until they finish, hit `response_body_idle_timeout_secs`, disconnect, or drain during `SIGTERM` (`server.shutdown_timeout_secs`).
+
+### Supported Convergence Procedure Across Replicas
+
+1. **Docker Compose / Dokploy with single-file bind mounts:** Never rely on `SIGHUP` alone (host `mv` leaves containers pinned to the old inode). Follow [`docs/docker-dokploy-rotation-runbook.md`](docker-dokploy-rotation-runbook.md) to force-recreate **every** Keyveil container and verify the container ID changed.
+2. **Multi-replica Cloud Run / Kubernetes (declarative YAML or shared Admin `StateStore`):** Roll/restart **every** serving replica so all old instances drain and terminate.
+3. **Verify revocation per instance:** Send a test request with the old virtual key directly to **each** serving instance (reading the key via stdin/`curl -K -`, never CLI arguments) and confirm every instance returns `401 Unauthorized`.
 
 ### Opt-In Strict Policy Check (`keyveil check --strict`)
 
@@ -51,21 +62,22 @@ Before deploying or reloading a configuration, run the opt-in strict audit to ca
 keyveil check --strict -c /etc/keyveil/keyveil.yaml
 ```
 
-Existing configurations remain 100% compatible when `--strict` is omitted. When `--strict` reports warnings, it prints the exact finding code and YAML remediation for each item and exits non-zero (ideal as a CI / pre-deploy gate).
+Existing configurations remain 100% compatible when `--strict` is omitted (expiry is never silently imposed on existing installations). When `--strict` reports warnings, it prints the exact finding code and YAML remediation for each item and exits non-zero. See [`docs/docker-dokploy-rotation-runbook.md`](docker-dokploy-rotation-runbook.md#scheduled-virtual-key-expiry--renewal-procedure) for pairing `expires_at` with scheduled zero-downtime renewal.
 
 ---
 
-## 3. Request Rate Limits vs. LLM Spending Budgets
+## 3. Request Rate Limits, Token Quotas & Real Spending Controls
 
-**`rate_limit` in Keyveil (`requests_per_minute` / `burst`) is an HTTP request-velocity limit, NOT a token or dollar spending budget.** A single large multimodal Gemini request can consume tens of thousands of tokens even under a low RPM cap.
+**Neither Keyveil's HTTP rate limits (`requests_per_minute` / `burst`) NOR provider token quotas (`TPM` / `RPD`) are hard dollar caps, and alerts-only Cloud Billing budgets do NOT stop spending.** A single multimodal prompt can consume tens of thousands of tokens under a low RPM cap, token pricing varies sharply across models/context lengths, and billing budget emails arrive after spend has already occurred.
 
-| Control Layer | What It Enforces | Still Applies If LiteLLM Is Compromised? |
+| Control Layer | What It Actually Enforces | Still Applies If LiteLLM Is Compromised? |
 | --- | --- | --- |
-| **LiteLLM** (virtual keys, team budgets, model spend caps) | Per-user/team USD budgets, token accounting, prompt routing | **No** — controls inside LiteLLM can be bypassed if LiteLLM itself is compromised |
+| **LiteLLM** (virtual keys, team budgets, model spend caps) | Per-user/team USD estimates, token accounting, prompt routing | **No** — controls inside LiteLLM can be bypassed if LiteLLM itself is compromised |
 | **Keyveil** (`allow_methods`, `allow_paths`, `deny_paths`) | Blocks fine-tuning, file upload/exfiltration, corpora, context caching, `DELETE` | **Yes** — enforced outside LiteLLM on every request |
-| **Keyveil** (`rate_limit` + `max_request_body_bytes`) | Caps HTTP request velocity (RPM/burst) and maximum single-request payload size | **Yes** — bounds flood rate and per-request payload size (still **not** a dollar cap) |
-| **Keyveil** (`expires_at` + revocation) | Bounds virtual-key lifetime without exposing the real Gemini key | **Yes** — revoking the virtual key cuts off LiteLLM immediately |
-| **Google Cloud / Gemini API Quotas & Billing Budgets** | Hard per-minute token quotas (TPM), daily request caps (RPD), billing alerts / budget-triggered shutoff | **Yes** — **this is the only layer that hard-caps token volume and dollar spend if LiteLLM is compromised** |
+| **Keyveil** (`rate_limit` + `max_request_body_bytes`) | Caps HTTP request velocity (RPM/burst) and maximum single-request payload size (**not** a dollar cap) | **Yes** — bounds flood rate and per-request payload size |
+| **Keyveil** (`expires_at` + revocation) | Bounds virtual-key lifetime without exposing the real Gemini key | **Yes** — revoking the virtual key cuts off LiteLLM once all replicas converge |
+| **Google Cloud / Gemini API Quotas (TPM / RPD)** | Caps maximum token/request throughput per minute/day (bounds worst-case burn rate, **not** an exact dollar cap) | **Yes** — enforced by Google outside both LiteLLM and Keyveil |
+| **Automated Billing Circuit Breaker** (Cloud Billing Pub/Sub budget notifications -> Cloud Function/Run that disables billing or zeroes quotas) | Automated hard stop when spend crosses a threshold (**alerts-only budgets do NOT stop spend**) | **Yes** — the only mechanism that automatically halts spend if LiteLLM is compromised |
 
 ---
 

@@ -85,3 +85,7 @@ jobs:
         env:
           KEYVEIL_IMAGE: keyveil:ci
         run: bash scripts/ci-litellm-demo-e2e.sh
+      - name: E2E test Docker single-file bind-mount rotation (config-only & secret-only)
+        env:
+          KEYVEIL_IMAGE: keyveil:ci
+        run: bash scripts/ci-docker-rotation-e2e.sh
