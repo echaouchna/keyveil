@@ -50,6 +50,10 @@ pub enum ProxyError {
     #[error("rate limit exceeded")]
     RateLimited { retry_after_secs: u64 },
 
+    /// Refused by the embedder's [`crate::meter::Meter`] (e.g. a usage budget is spent).
+    #[error("usage budget exceeded: {0}")]
+    BudgetExceeded(String),
+
     #[error("secret resolution failed: {0}")]
     SecretError(String),
 
@@ -103,6 +107,11 @@ impl ProxyError {
                 "rate_limited",
                 "Rate limit exceeded",
             ),
+            ProxyError::BudgetExceeded(_) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "budget_exceeded",
+                "Usage limit reached",
+            ),
             ProxyError::SecretError(_) => (
                 StatusCode::BAD_GATEWAY,
                 "upstream_auth_unavailable",
@@ -136,6 +145,7 @@ impl ProxyError {
             ProxyError::PayloadTooLarge => "payload_too_large".to_string(),
             ProxyError::RequestBodyTimeout => "request_body_timeout".to_string(),
             ProxyError::RateLimited { .. } => "rate_limited".to_string(),
+            ProxyError::BudgetExceeded(r) => format!("budget_exceeded:{r}"),
             ProxyError::SecretError(r) => format!("secret_error:{r}"),
             ProxyError::UpstreamError(r) => format!("upstream_error:{r}"),
             ProxyError::UpstreamRedirectRejected => "upstream_redirect_rejected".to_string(),

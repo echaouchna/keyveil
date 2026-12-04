@@ -29,6 +29,7 @@ use crate::build_info::build_info;
 use crate::config::{Config, InjectConfig};
 use crate::error::{KeyveilError, ProxyError};
 use crate::http_client::{build_http_client, ensure_crypto_provider, HttpClient};
+use crate::meter::{Admission, Meter, MeteredBody, MeteredInfo};
 use crate::metrics::Metrics;
 use crate::policy::{resolve_route_audited, sanitize_and_normalize_path};
 use crate::ratelimit::RateLimiter;
@@ -208,6 +209,7 @@ pub struct AppState {
     metrics: Arc<Metrics>,
     admin: Option<Arc<AdminController>>,
     secret_providers: Arc<[Arc<dyn SecretProvider>]>,
+    meter: Option<Arc<dyn Meter>>,
 }
 
 impl AppState {
@@ -225,6 +227,13 @@ impl AppState {
     /// Build `AppState` with additional custom secret providers, for embedding Keyveil as a library
     /// (e.g. a `keychain://` provider backed by the OS keychain). The providers are kept for every
     /// later [`AppState::reload`]. Built-in schemes cannot be overridden.
+    /// Admit and account every proxied request through `meter` (see [`crate::meter`]).
+    #[must_use]
+    pub fn with_meter(mut self, meter: Arc<dyn Meter>) -> Self {
+        self.meter = Some(meter);
+        self
+    }
+
     pub fn with_secret_providers(
         config: Config,
         admin: Option<Arc<AdminController>>,
@@ -241,6 +250,7 @@ impl AppState {
             metrics,
             admin,
             secret_providers: providers.into(),
+            meter: None,
         })
     }
 
@@ -257,6 +267,7 @@ impl AppState {
             metrics,
             admin: None,
             secret_providers: Arc::from(Vec::new()),
+            meter: None,
         })
     }
 
@@ -296,6 +307,38 @@ pub async fn serve_listener<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    serve(listener, state, None, shutdown).await
+}
+
+/// Like [`serve_listener`], but every connection is TLS with `tls` (HTTP/1.1 and, when the
+/// config's ALPN offers it, HTTP/2). Requests are handled exactly as on plain listeners.
+pub async fn serve_tls_listener<F>(
+    listener: TcpListener,
+    state: AppState,
+    tls: Arc<rustls::ServerConfig>,
+    shutdown: F,
+) -> Result<(), KeyveilError>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    serve(
+        listener,
+        state,
+        Some(tokio_rustls::TlsAcceptor::from(tls)),
+        shutdown,
+    )
+    .await
+}
+
+async fn serve<F>(
+    listener: TcpListener,
+    state: AppState,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    shutdown: F,
+) -> Result<(), KeyveilError>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let initial_cfg = state.current().await.config.server.clone();
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
     let mut server_builder = AutoServerBuilder::new(TokioExecutor::new());
@@ -303,6 +346,8 @@ where
         .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(initial_cfg.header_read_timeout_secs));
+    let server_builder = Arc::new(server_builder);
+    let handshake_timeout = Duration::from_secs(initial_cfg.header_read_timeout_secs);
     let conn_limit = Arc::new(Semaphore::new(initial_cfg.max_connections));
     let mut shutdown = Box::pin(shutdown);
 
@@ -326,7 +371,6 @@ where
                     continue;
                 };
                 let _ = stream.set_nodelay(true);
-                let io = TokioIo::new(stream);
                 let state = state.clone();
 
                 let svc = service_fn(move |req: Request<Incoming>| {
@@ -336,17 +380,47 @@ where
                     }
                 });
 
-                let conn = server_builder
-                    .serve_connection_with_upgrades(io, svc)
-                    .into_owned();
-                let watched = graceful.watch(conn);
-
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    if let Err(err) = watched.await {
-                        warn!(peer = %peer_addr, error = %err, "connection error");
+                match &tls {
+                    None => {
+                        let conn = server_builder
+                            .serve_connection_with_upgrades(TokioIo::new(stream), svc)
+                            .into_owned();
+                        let watched = graceful.watch(conn);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            if let Err(err) = watched.await {
+                                warn!(peer = %peer_addr, error = %err, "connection error");
+                            }
+                        });
                     }
-                });
+                    Some(acceptor) => {
+                        // The handshake runs in the connection's task so a slow client can't
+                        // stall the accept loop.
+                        let acceptor = acceptor.clone();
+                        let watcher = graceful.watcher();
+                        let builder = Arc::clone(&server_builder);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let stream = match tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await {
+                                Ok(Ok(s)) => s,
+                                Ok(Err(err)) => {
+                                    warn!(peer = %peer_addr, error = %err, "TLS handshake failed");
+                                    return;
+                                }
+                                Err(_) => {
+                                    warn!(peer = %peer_addr, "TLS handshake timed out");
+                                    return;
+                                }
+                            };
+                            let conn = builder
+                                .serve_connection_with_upgrades(TokioIo::new(stream), svc)
+                                .into_owned();
+                            if let Err(err) = watcher.watch(conn).await {
+                                warn!(peer = %peer_addr, error = %err, "connection error");
+                            }
+                        });
+                    }
+                }
             }
         }
     }
@@ -416,7 +490,7 @@ async fn handle_request(
 
     // 3. Proxy path
     let mut audit = AuditContext::default();
-    match proxy_request(&rt, req, started, peer_addr, &mut audit).await {
+    match proxy_request(&rt, req, started, peer_addr, &mut audit, app.meter.as_ref()).await {
         Ok(resp) => resp,
         Err(err) => {
             let latency_ms = started.elapsed().as_millis() as u64;
@@ -546,6 +620,7 @@ async fn proxy_request(
     started: Instant,
     peer_addr: SocketAddr,
     audit: &mut AuditContext,
+    meter: Option<&Arc<dyn Meter>>,
 ) -> Result<Response<ProxyBody>, ProxyError> {
     // 1. Validate & normalize path BEFORE authentication/routing/policy
     let raw_path = req.uri().path();
@@ -579,6 +654,22 @@ async fn proxy_request(
         },
     )?;
 
+    // 4b. Embedder usage budget, for the services the meter cares about.
+    let meter = meter.filter(|m| m.meters(&auth_caller.name, &route.service_name));
+    // Released when dropped: on any early return below, or when the response body ends.
+    let mut admission = match meter {
+        Some(m) => {
+            m.admit(&auth_caller.name, &route.service_name)
+                .map_err(ProxyError::BudgetExceeded)?;
+            Some(Admission::new(
+                Arc::clone(m),
+                &auth_caller.name,
+                &route.service_name,
+            ))
+        }
+        None => None,
+    };
+
     // How the real secret is attached for this request (resolves `match_caller`).
     let inject = resolve_inject(route.inject, &auth_caller);
     let inject: &InjectConfig = &inject;
@@ -595,7 +686,14 @@ async fn proxy_request(
             .unwrap_or(rt.config.server.request_body_timeout_secs),
     );
 
-    let (parts, incoming_body) = req.into_parts();
+    let (mut parts, incoming_body) = req.into_parts();
+    if meter.is_some() {
+        // Usage is read from the response body, which needs it uncompressed.
+        parts.headers.insert(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+    }
     let body_bytes = tokio::time::timeout(
         req_body_timeout,
         Limited::new(incoming_body, max_body).collect(),
@@ -604,6 +702,7 @@ async fn proxy_request(
     .map_err(|_| ProxyError::RequestBodyTimeout)?
     .map_err(|_| ProxyError::PayloadTooLarge)?
     .to_bytes();
+    let request_bytes = body_bytes.len() as u64;
 
     let timeout_secs = route
         .service
@@ -853,7 +952,35 @@ async fn proxy_request(
         }
     }
     let timed_body: ProxyBody = IdleTimeoutBody::new(resp_body, resp_idle_timeout).boxed();
-    Ok(builder.body(timed_body).unwrap())
+    let body = match (meter, admission.take()) {
+        (Some(m), Some(admission)) => {
+            let scan = !resp_parts
+                .headers
+                .contains_key(http::header::CONTENT_ENCODING);
+            let sse = resp_parts
+                .headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim_start().starts_with("text/event-stream"));
+            MeteredBody::new(
+                timed_body,
+                Arc::clone(m),
+                MeteredInfo {
+                    caller: auth_caller.name.clone(),
+                    service: route.service_name.clone(),
+                    path: route.upstream_path.clone(),
+                    status: status.as_u16(),
+                    scan,
+                    sse,
+                    request_bytes,
+                },
+                admission,
+            )
+            .boxed()
+        }
+        _ => timed_body,
+    };
+    Ok(builder.body(body).unwrap())
 }
 
 #[allow(clippy::too_many_arguments)]

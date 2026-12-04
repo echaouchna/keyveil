@@ -4,6 +4,7 @@ pub mod build_info;
 pub mod config;
 pub mod error;
 pub mod http_client;
+pub mod meter;
 pub mod metrics;
 pub mod policy;
 pub mod proxy;
