@@ -8,6 +8,30 @@ All notable changes to Keyveil are documented in this file.
 - Library API for embedder-registered secret providers: `AppState::with_secret_providers`,
   `SecretStore::from_config_with_providers` and `Config::validate_with_secret_schemes`.
   Custom schemes cannot shadow built-in ones and are rejected unless registered; the CLI is unchanged.
+- `security.allowed_hosts`: serve only requests whose `Host` is one of the listed names
+  (421 otherwise), checked before any route including `/_keyveil/*`. Defends loopback
+  deployments against DNS rebinding. Empty by default, so existing configs are unaffected.
+- "request rejected" audit events now include `caller`, `service` and `path` when they are
+  known at the point of rejection (paths truncated to 256 bytes; never query strings), and
+  "proxied request" events include `peer` and `key_header` (the header the virtual key came in).
+- `inject: { type: match_caller, fallback: … }`: put the real secret in the same credential header
+  and scheme the caller used for its virtual key (`Authorization: Bearer|Token|ApiKey`, `x-api-key`,
+  `private-token`, or a `security.virtual_key_headers` header). Callers using `x-keyveil-key` get
+  the fallback, which must be `bearer` or `header` (default `bearer`); query and Basic injection
+  are never chosen this way. Lets one service serve both a provider's own SDK and its
+  OpenAI-compatible endpoint.
+- `meter`: optional usage metering. `AppState::with_meter` takes a `Meter` that can refuse a
+  request before it is forwarded (429 `budget_exceeded`) and is told the token usage each
+  response reported (OpenAI, Anthropic and Gemini formats, streamed or not). Usage is read only
+  from the usage object at its documented place in the response JSON (or in each server-sent
+  event), never from model output such as tool arguments. Every admitted request whose response
+  starts is recorded, with its request and response sizes and whether it completed, so an
+  embedder can charge an estimate when usage is missing; `Meter::release` is called once per
+  admitted request however it ends, for in-flight limits. While metering is on, upstream
+  responses are requested uncompressed so usage can be read.
+- `proxy::serve_tls_listener`: serve the same proxy over TLS with a caller-supplied
+  `rustls::ServerConfig` (HTTP/1.1 and HTTP/2 via ALPN). The handshake runs per connection with
+  the header read timeout, so slow clients can't stall the accept loop.
 
 ## [0.1.0] - 2026-12-02
 
