@@ -8,6 +8,12 @@ All notable changes to Keyveil are documented in this file.
 - Library API for embedder-registered secret providers: `AppState::with_secret_providers`,
   `SecretStore::from_config_with_providers` and `Config::validate_with_secret_schemes`.
   Custom schemes cannot shadow built-in ones and are rejected unless registered; the CLI is unchanged.
+- `security.allowed_hosts`: serve only requests whose `Host` is one of the listed names
+  (421 otherwise), checked before any route including `/_keyveil/*`. Defends loopback
+  deployments against DNS rebinding. Empty by default, so existing configs are unaffected.
+- "request rejected" audit events now include `caller`, `service` and `path` when they are
+  known at the point of rejection (paths truncated to 256 bytes; never query strings), and
+  "proxied request" events include `peer`.
 
 ## [0.1.0] - 2026-12-02
 

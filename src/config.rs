@@ -218,6 +218,12 @@ pub struct SecurityConfig {
     /// Allow `/s/<service>/...` automatic path prefix routing (default: true).
     #[serde(default = "default_true")]
     pub enable_path_routing: bool,
+
+    /// If set, only requests whose `Host` (without port) is one of these names are served;
+    /// others get 421. Defends a loopback-only proxy against DNS rebinding from web pages,
+    /// e.g. `["127.0.0.1", "localhost", "::1"]`. Empty (default) accepts any host.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
 }
 
 impl Default for SecurityConfig {
@@ -232,6 +238,7 @@ impl Default for SecurityConfig {
             virtual_key_headers: Vec::new(),
             service_header: default_service_header(),
             enable_path_routing: true,
+            allowed_hosts: Vec::new(),
         }
     }
 }
@@ -722,6 +729,20 @@ pub enum InjectConfig {
         param: String,
     },
 
+    /// Sends the secret the same way the caller sent its virtual key, so one service works for
+    /// clients that authenticate differently (e.g. a native SDK using `x-goog-api-key` and an
+    /// OpenAI-compatible client using `Authorization: Bearer` against the same API):
+    /// - `Authorization: Bearer|Token|ApiKey <key>` -> `Authorization` with the same scheme;
+    /// - `x-api-key`, `private-token` or a `security.virtual_key_headers` header -> that header.
+    ///
+    /// Keyveil-only headers (`x-keyveil-key`, `x-serverless-authorization`) and GCP OIDC callers
+    /// use `fallback` (`bearer` or `header` only; default `bearer`). The secret is only ever put in
+    /// one of these credential headers, never in the query string or an arbitrary header.
+    MatchCaller {
+        #[serde(default)]
+        fallback: Option<Box<InjectConfig>>,
+    },
+
     /// Exchanges the fetched secret (`client_secret`) for a cached OAuth2 `access_token` using
     /// `grant_type=client_credentials` and injects `Authorization: Bearer <access_token>`.
     /// Ideal for Microsoft Graph, SharePoint, Salesforce, SAP BTP/OData, ServiceNow, Okta, etc.
@@ -898,6 +919,17 @@ impl Config {
     pub fn validate_with_secret_schemes(&self, extra_schemes: &[&str]) -> Result<(), KeyveilError> {
         for scheme in extra_schemes {
             validate_custom_secret_scheme(scheme)?;
+        }
+        for h in &self.security.allowed_hosts {
+            if h.is_empty()
+                || h.len() > 253
+                || h.chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || c == '/')
+            {
+                return Err(KeyveilError::Config(format!(
+                    "security.allowed_hosts entry '{h}' must be a bare host name or IP address"
+                )));
+            }
         }
         if self.version != "1" {
             return Err(KeyveilError::Config(format!(
@@ -1450,6 +1482,15 @@ fn validate_upstream_url(service: &str, raw: &str) -> Result<(), KeyveilError> {
 fn validate_inject(service: &str, inject: &InjectConfig) -> Result<(), KeyveilError> {
     match inject {
         InjectConfig::Bearer => Ok(()),
+        InjectConfig::MatchCaller { fallback } => match fallback.as_deref() {
+            None => Ok(()),
+            Some(f @ (InjectConfig::Bearer | InjectConfig::Header { .. })) => {
+                validate_inject(service, f)
+            }
+            Some(_) => Err(KeyveilError::Config(format!(
+                "service '{service}': match_caller fallback must be 'bearer' or 'header'"
+            ))),
+        },
         InjectConfig::Header { name, .. } => {
             let trimmed = name.trim();
             if trimmed.is_empty() {

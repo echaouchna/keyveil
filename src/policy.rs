@@ -98,6 +98,27 @@ pub fn resolve_route<'a>(
     headers: &HeaderMap,
     normalized_path: &str,
 ) -> Result<ResolvedRoute<'a>, ProxyError> {
+    resolve_route_audited(
+        config,
+        caller,
+        method,
+        headers,
+        normalized_path,
+        &mut |_, _| {},
+    )
+}
+
+/// Like [`resolve_route`], but reports the configured service and upstream path to `on_service`
+/// as soon as they are known, so a later policy rejection can still be audited with them.
+/// `on_service` is only called for a service that exists in `config`.
+pub fn resolve_route_audited<'a>(
+    config: &'a Config,
+    caller: &'a CallerConfig,
+    method: &Method,
+    headers: &HeaderMap,
+    normalized_path: &str,
+    on_service: &mut dyn FnMut(&str, &str),
+) -> Result<ResolvedRoute<'a>, ProxyError> {
     let (service_name, upstream_path) =
         identify_service_and_path(config, caller, headers, normalized_path)?;
 
@@ -105,6 +126,7 @@ pub fn resolve_route<'a>(
         .services
         .get(&service_name)
         .ok_or(ProxyError::ServiceNotFound("unknown_service"))?;
+    on_service(&service_name, &upstream_path);
 
     // Caller must be explicitly bound to the resolved service
     let binding = caller

@@ -24,13 +24,13 @@ use tracing::{error, info, warn};
 use url::Url;
 
 use crate::admin::AdminController;
-use crate::auth::{AuthMethod, Authenticator};
+use crate::auth::{AuthMethod, AuthenticatedCaller, Authenticator};
 use crate::build_info::build_info;
 use crate::config::{Config, InjectConfig};
 use crate::error::{KeyveilError, ProxyError};
 use crate::http_client::{build_http_client, ensure_crypto_provider, HttpClient};
 use crate::metrics::Metrics;
-use crate::policy::{resolve_route, sanitize_and_normalize_path};
+use crate::policy::{resolve_route_audited, sanitize_and_normalize_path};
 use crate::ratelimit::RateLimiter;
 use crate::secrets::oauth2::OAuth2TokenCache;
 use crate::secrets::{SecretProvider, SecretStore, SecretValue};
@@ -374,6 +374,24 @@ async fn handle_request(
     let method = req.method().clone();
     let raw_path = req.uri().path().to_string();
 
+    // 0. Optional Host allowlist (DNS-rebinding defense), before any route is served.
+    if !rt.config.security.allowed_hosts.is_empty()
+        && !host_allowed(&req, &rt.config.security.allowed_hosts)
+    {
+        warn!(
+            peer = %peer_addr,
+            method = %method,
+            status = StatusCode::MISDIRECTED_REQUEST.as_u16(),
+            reason = "bad_request:host_not_allowed",
+            latency_ms = started.elapsed().as_millis() as u64,
+            "request rejected"
+        );
+        return json_response(
+            StatusCode::MISDIRECTED_REQUEST,
+            r#"{"error":"misdirected_request","message":"Host not served by this proxy"}"#,
+        );
+    }
+
     // 1. Opt-in Passkey Admin UI & API under `/_keyveil/admin*`
     if raw_path == "/_keyveil/admin" || raw_path.starts_with("/_keyveil/admin/") {
         if let Some(admin) = app.admin() {
@@ -397,7 +415,8 @@ async fn handle_request(
     }
 
     // 3. Proxy path
-    match proxy_request(&rt, req, started).await {
+    let mut audit = AuditContext::default();
+    match proxy_request(&rt, req, started, peer_addr, &mut audit).await {
         Ok(resp) => resp,
         Err(err) => {
             let latency_ms = started.elapsed().as_millis() as u64;
@@ -407,8 +426,12 @@ async fn handle_request(
                 _ => {}
             }
             let (status, code, message) = err.client_response();
+            // caller/service/path are recorded only when known; never secrets or query strings.
             warn!(
                 peer = %peer_addr,
+                caller = audit.caller.as_deref(),
+                service = audit.service.as_deref(),
+                path = audit.path.as_deref(),
                 method = %method,
                 status = status.as_u16(),
                 reason = %err.audit_reason(),
@@ -470,20 +493,73 @@ fn handle_internal_route(rt: &RuntimeState, method: &Method, path: &str) -> Resp
     }
 }
 
+/// Whether the request's target host (the `Host` header, or the URI authority for
+/// absolute-form and HTTP/2 requests), without port, is one of `allowed`.
+fn host_allowed<B>(req: &Request<B>, allowed: &[String]) -> bool {
+    let from_header = req
+        .headers()
+        .get(http::header::HOST)
+        .map(|v| v.to_str().ok());
+    let host = match (req.uri().authority(), from_header) {
+        (_, Some(None)) => return false, // non-ASCII Host header
+        (Some(a), Some(Some(h))) if !a.as_str().eq_ignore_ascii_case(h) => return false,
+        (Some(a), _) => a.host().to_string(),
+        (None, Some(Some(h))) => match h.parse::<http::uri::Authority>() {
+            Ok(a) => a.host().to_string(),
+            Err(_) => return false,
+        },
+        (None, None) => return false,
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    allowed.iter().any(|a| {
+        a.trim_start_matches('[')
+            .trim_end_matches(']')
+            .eq_ignore_ascii_case(host)
+    })
+}
+
+/// What is known about a request when it is rejected, for the audit log.
+#[derive(Default)]
+struct AuditContext {
+    caller: Option<String>,
+    service: Option<String>,
+    path: Option<String>,
+}
+
+/// Longest path kept in an audit record.
+const AUDIT_PATH_MAX: usize = 256;
+
+fn audit_path(path: &str) -> String {
+    if path.len() <= AUDIT_PATH_MAX {
+        return path.to_string();
+    }
+    let mut end = AUDIT_PATH_MAX;
+    while !path.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &path[..end])
+}
+
 async fn proxy_request(
     rt: &RuntimeState,
     req: Request<Incoming>,
     started: Instant,
+    peer_addr: SocketAddr,
+    audit: &mut AuditContext,
 ) -> Result<Response<ProxyBody>, ProxyError> {
     // 1. Validate & normalize path BEFORE authentication/routing/policy
     let raw_path = req.uri().path();
+    // The URI path never includes the query string.
+    audit.path = Some(audit_path(raw_path));
     let normalized_path = sanitize_and_normalize_path(raw_path)?;
+    audit.path = Some(audit_path(&normalized_path));
     let raw_query = req.uri().query().map(str::to_string);
     let method = req.method().clone();
 
     // 2. Authenticate caller (Virtual Key or GCP Service Account OIDC JWT)
     let auth_caller = rt.authenticator.authenticate(req.headers()).await?;
     let caller_cfg = rt.authenticator.caller(auth_caller.caller_index);
+    audit.caller = Some(auth_caller.name.clone());
 
     // 3. Rate limit check per caller
     if let Err(retry_after_secs) = rt.rate_limiter.check(&auth_caller.name) {
@@ -491,13 +567,21 @@ async fn proxy_request(
     }
 
     // 4. Resolve backend service, secret URI, injection strategy, and enforce method/path policy
-    let route = resolve_route(
+    let route = resolve_route_audited(
         &rt.config,
         caller_cfg,
         &method,
         req.headers(),
         &normalized_path,
+        &mut |service, upstream_path| {
+            audit.service = Some(service.to_string());
+            audit.path = Some(audit_path(upstream_path));
+        },
     )?;
+
+    // How the real secret is attached for this request (resolves `match_caller`).
+    let inject = resolve_inject(route.inject, &auth_caller);
+    let inject: &InjectConfig = &inject;
 
     // 5. Enforce maximum request body size AND read deadline (Slow-POST defense)
     let max_body = route
@@ -540,7 +624,7 @@ async fn proxy_request(
         .get(route.secret_uri)
         .await
         .map_err(|e| ProxyError::SecretError(e.to_string()))?;
-    let mut effective_secret = resolve_effective_secret(rt, route.inject, &secret).await?;
+    let mut effective_secret = resolve_effective_secret(rt, inject, &secret).await?;
 
     // 7. Dispatch upstream (with optional single retry after cache invalidation on 401)
     let mut upstream_resp = dispatch_upstream(
@@ -551,7 +635,7 @@ async fn proxy_request(
         &route.upstream_path,
         raw_query.as_deref(),
         &route.service.static_headers,
-        route.inject,
+        inject,
         &effective_secret,
         body_bytes.clone(),
         Duration::from_secs(timeout_secs),
@@ -566,7 +650,7 @@ async fn proxy_request(
             scope,
             extra_params,
             ..
-        } = route.inject
+        } = inject
         {
             if rt
                 .oauth2
@@ -585,7 +669,7 @@ async fn proxy_request(
         if invalidated {
             if let Ok(fresh_secret) = rt.secrets.get(route.secret_uri).await {
                 if let Ok(fresh_effective) =
-                    resolve_effective_secret(rt, route.inject, &fresh_secret).await
+                    resolve_effective_secret(rt, inject, &fresh_secret).await
                 {
                     effective_secret = fresh_effective;
                     upstream_resp = dispatch_upstream(
@@ -596,7 +680,7 @@ async fn proxy_request(
                         &route.upstream_path,
                         raw_query.as_deref(),
                         &route.service.static_headers,
-                        route.inject,
+                        inject,
                         &effective_secret,
                         body_bytes,
                         Duration::from_secs(timeout_secs),
@@ -636,9 +720,11 @@ async fn proxy_request(
         AuthMethod::GcpServiceAccountOidc => "gcp_oidc",
     };
     info!(
+        peer = %peer_addr,
         caller = %auth_caller.name,
         principal = %auth_caller.principal,
         auth_method = auth_kind,
+        key_header = auth_caller.key_source.as_ref().map(|k| k.header.as_str()),
         service = %route.service_name,
         method = %method,
         path = %route.upstream_path,
@@ -660,7 +746,7 @@ async fn proxy_request(
 
     let final_headers = if rt.config.security.scrub_response_headers {
         let (scrubbed_headers, hdr_scrubbed) =
-            scrub_response_headers(&cleaned_headers, effective_secret.expose(), route.inject);
+            scrub_response_headers(&cleaned_headers, effective_secret.expose(), inject);
         if hdr_scrubbed {
             rt.metrics.record_scrubbed_response();
             warn!(
@@ -704,7 +790,7 @@ async fn proxy_request(
             Ok(Ok(col)) => {
                 let raw_bytes = col.to_bytes();
                 let (scrubbed, did_scrub) =
-                    scrub_secret_bytes(&raw_bytes, effective_secret.expose(), route.inject);
+                    scrub_secret_bytes(&raw_bytes, effective_secret.expose(), inject);
                 if did_scrub {
                     rt.metrics.record_scrubbed_response();
                     warn!(
@@ -926,6 +1012,12 @@ fn inject_secret_header(
         InjectConfig::Query { .. } => {
             // Already injected into URL query string
         }
+        InjectConfig::MatchCaller { .. } => {
+            // Resolved per request by `resolve_inject` before reaching here.
+            return Err(ProxyError::SecretError(
+                "match_caller injection was not resolved".to_string(),
+            ));
+        }
         InjectConfig::Oauth2ClientCredentials { .. } => {
             let val =
                 HeaderValue::from_str(&format!("Bearer {}", secret.expose())).map_err(|_| {
@@ -937,6 +1029,31 @@ fn inject_secret_header(
         }
     }
     Ok(())
+}
+
+/// Turn `match_caller` into the concrete injection for this request: the same credential
+/// header (and scheme) the caller's virtual key arrived in, else the fallback (default Bearer).
+fn resolve_inject<'a>(
+    inject: &'a InjectConfig,
+    caller: &AuthenticatedCaller,
+) -> std::borrow::Cow<'a, InjectConfig> {
+    use std::borrow::Cow;
+    let InjectConfig::MatchCaller { fallback } = inject else {
+        return Cow::Borrowed(inject);
+    };
+    match &caller.key_source {
+        Some(src) if src.header == "authorization" && src.prefix == "Bearer " => {
+            Cow::Owned(InjectConfig::Bearer)
+        }
+        Some(src) => Cow::Owned(InjectConfig::Header {
+            name: src.header.clone(),
+            prefix: src.prefix.clone(),
+        }),
+        None => match fallback.as_deref() {
+            Some(f) => Cow::Borrowed(f),
+            None => Cow::Owned(InjectConfig::Bearer),
+        },
+    }
 }
 
 async fn resolve_effective_secret(

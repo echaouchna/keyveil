@@ -69,6 +69,7 @@ pub fn build_public_info(config: &Config, metrics: MetricsSnapshot) -> PublicInf
 
             let inject_type = match svc.inject {
                 InjectConfig::Bearer => "bearer",
+                InjectConfig::MatchCaller { .. } => "match_caller",
                 InjectConfig::Header { .. } => "header",
                 InjectConfig::Basic { .. } => "basic",
                 InjectConfig::Query { .. } => "query",

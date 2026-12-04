@@ -67,6 +67,18 @@ pub struct AuthenticatedCaller {
     pub name: String,
     pub method: AuthMethod,
     pub principal: String,
+    /// Where the matching virtual key was found, if it was in a standard credential header
+    /// (used by `inject: match_caller`).
+    pub key_source: Option<KeySource>,
+}
+
+/// A standard credential header a virtual key arrived in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeySource {
+    /// Lowercase header name, e.g. `authorization` or `x-goog-api-key`.
+    pub header: String,
+    /// Literal text before the key, e.g. `"Bearer "`; empty for raw values.
+    pub prefix: String,
 }
 
 struct CompiledVirtualKey {
@@ -170,7 +182,7 @@ impl Authenticator {
         }
 
         // 1. Try virtual key matching first (constant-time across all configured hashes)
-        for token in &tokens {
+        for (token, source) in &tokens {
             if let Some(idx) = self.match_virtual_key(token) {
                 let caller = &self.callers[idx];
                 check_caller_active(caller)?;
@@ -179,13 +191,14 @@ impl Authenticator {
                     name: caller.name.clone(),
                     method: AuthMethod::VirtualKey,
                     principal: caller.name.clone(),
+                    key_source: source.clone(),
                 });
             }
         }
 
         // 2. If any caller uses GCP SA OIDC and a token looks like a JWT, verify against JWKS
         if !self.sa_rules.is_empty() {
-            for token in &tokens {
+            for (token, _) in &tokens {
                 if looks_like_jwt(token) {
                     let email = self.verify_gcp_oidc_jwt(token).await?;
                     if let Some(idx) = self.match_service_account(&email) {
@@ -196,6 +209,7 @@ impl Authenticator {
                             name: caller.name.clone(),
                             method: AuthMethod::GcpServiceAccountOidc,
                             principal: email,
+                            key_source: None,
                         });
                     }
                     return Err(ProxyError::Forbidden("service_account_not_authorized"));
@@ -206,31 +220,36 @@ impl Authenticator {
         Err(ProxyError::Unauthorized("invalid_credentials"))
     }
 
-    fn extract_tokens(&self, headers: &HeaderMap) -> Vec<String> {
+    /// Candidate credentials with where each came from (`None` for Keyveil-only headers).
+    fn extract_tokens(&self, headers: &HeaderMap) -> Vec<(String, Option<KeySource>)> {
         let mut out = Vec::new();
 
         // Authorization: Bearer <token> or raw token
         for header_name in ["authorization", "x-serverless-authorization"] {
+            let standard = header_name == "authorization";
             if let Some(val) = headers.get(header_name).and_then(|v| v.to_str().ok()) {
                 let trimmed = val.trim();
-                if let Some(bearer) = trimmed
+                let (prefix, tok) = if let Some(t) = trimmed
                     .strip_prefix("Bearer ")
                     .or_else(|| trimmed.strip_prefix("bearer "))
                 {
-                    let t = bearer.trim();
-                    if !t.is_empty() {
-                        out.push(t.to_string());
-                    }
-                } else if let Some(tok) = trimmed
-                    .strip_prefix("Token ")
-                    .or_else(|| trimmed.strip_prefix("ApiKey "))
-                {
-                    let t = tok.trim();
-                    if !t.is_empty() {
-                        out.push(t.to_string());
-                    }
-                } else if !trimmed.is_empty() && !trimmed.contains(' ') {
-                    out.push(trimmed.to_string());
+                    ("Bearer ", t)
+                } else if let Some(t) = trimmed.strip_prefix("Token ") {
+                    ("Token ", t)
+                } else if let Some(t) = trimmed.strip_prefix("ApiKey ") {
+                    ("ApiKey ", t)
+                } else if !trimmed.contains(' ') {
+                    ("", trimmed)
+                } else {
+                    continue;
+                };
+                let t = tok.trim();
+                if !t.is_empty() {
+                    let source = standard.then(|| KeySource {
+                        header: header_name.to_string(),
+                        prefix: prefix.to_string(),
+                    });
+                    out.push((t.to_string(), source));
                 }
             }
         }
@@ -243,7 +262,11 @@ impl Authenticator {
             if let Some(val) = headers.get(name).and_then(|v| v.to_str().ok()) {
                 let t = val.trim();
                 if !t.is_empty() {
-                    out.push(t.to_string());
+                    let source = (name != "x-keyveil-key").then(|| KeySource {
+                        header: name.to_ascii_lowercase(),
+                        prefix: String::new(),
+                    });
+                    out.push((t.to_string(), source));
                 }
             }
         }
