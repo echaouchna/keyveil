@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,6 +52,26 @@ pub fn generate_virtual_key(prefix: &str) -> (String, String) {
 pub fn hash_virtual_key(key: &str) -> String {
     let digest = Sha256::digest(key.as_bytes());
     format!("sha256:{}", hex::encode(digest))
+}
+
+/// Keys an embedder issues while running (for example short-lived keys for one process),
+/// checked after the virtual keys in the configuration. Each stands for a configured caller and
+/// gets exactly that caller's services, rules and rate limit.
+pub trait KeyResolver: Send + Sync {
+    /// The caller `key` stands for, or `None` if it isn't a key this resolver issued. `peer` is
+    /// the client's address. Called with every credential a request carries that matched no
+    /// configured key, so it must be fast and must not block.
+    fn resolve(&self, key: &str, peer: SocketAddr) -> Option<ResolvedKey>;
+}
+
+/// What a [`KeyResolver`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedKey {
+    /// Name of a configured caller.
+    pub caller: String,
+    /// Logged as the request's `principal`, to tell this key's requests apart from the
+    /// caller's own key (e.g. `"run 12"`). Never put the key itself here.
+    pub principal: String,
 }
 
 /// How the caller authenticated on this request.
@@ -176,6 +197,16 @@ impl Authenticator {
         &self,
         headers: &HeaderMap,
     ) -> Result<AuthenticatedCaller, ProxyError> {
+        self.authenticate_with(headers, None).await
+    }
+
+    /// Like [`Authenticator::authenticate`], also accepting keys issued by `resolver`
+    /// (with the client's address).
+    pub async fn authenticate_with(
+        &self,
+        headers: &HeaderMap,
+        resolver: Option<(&dyn KeyResolver, SocketAddr)>,
+    ) -> Result<AuthenticatedCaller, ProxyError> {
         let tokens = self.extract_tokens(headers);
         if tokens.is_empty() {
             return Err(ProxyError::Unauthorized("missing_credentials"));
@@ -191,6 +222,27 @@ impl Authenticator {
                     name: caller.name.clone(),
                     method: AuthMethod::VirtualKey,
                     principal: caller.name.clone(),
+                    key_source: source.clone(),
+                });
+            }
+        }
+
+        // 1b. Keys the embedder issued at runtime, for one of the configured callers.
+        if let Some((resolver, peer)) = resolver {
+            for (token, source) in &tokens {
+                let Some(found) = resolver.resolve(token, peer) else {
+                    continue;
+                };
+                let Some(idx) = self.callers.iter().position(|c| c.name == found.caller) else {
+                    return Err(ProxyError::Unauthorized("invalid_credentials"));
+                };
+                let caller = &self.callers[idx];
+                check_caller_active(caller)?;
+                return Ok(AuthenticatedCaller {
+                    caller_index: idx,
+                    name: caller.name.clone(),
+                    method: AuthMethod::VirtualKey,
+                    principal: found.principal,
                     key_source: source.clone(),
                 });
             }

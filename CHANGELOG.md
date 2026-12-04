@@ -20,6 +20,10 @@ All notable changes to Keyveil are documented in this file.
   the fallback, which must be `bearer` or `header` (default `bearer`); query and Basic injection
   are never chosen this way. Lets one service serve both a provider's own SDK and its
   OpenAI-compatible endpoint.
+- `auth::KeyResolver`: embedders can accept keys they issue at runtime (for example a key that
+  lives only as long as one process). `AppState::with_key_resolver` asks the resolver about any
+  credential that matches no configured virtual key; each resolved key acts as a configured
+  caller, with its services, rules and rate limit, and logs the resolver's `principal`.
 - `meter`: optional usage metering. `AppState::with_meter` takes a `Meter` that can refuse a
   request before it is forwarded (429 `budget_exceeded`) and is told the token usage each
   response reported (OpenAI, Anthropic and Gemini formats, streamed or not). Usage is read only

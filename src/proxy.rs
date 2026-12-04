@@ -24,7 +24,7 @@ use tracing::{error, info, warn};
 use url::Url;
 
 use crate::admin::AdminController;
-use crate::auth::{AuthMethod, AuthenticatedCaller, Authenticator};
+use crate::auth::{AuthMethod, AuthenticatedCaller, Authenticator, KeyResolver};
 use crate::build_info::build_info;
 use crate::config::{Config, InjectConfig};
 use crate::error::{KeyveilError, ProxyError};
@@ -210,6 +210,7 @@ pub struct AppState {
     admin: Option<Arc<AdminController>>,
     secret_providers: Arc<[Arc<dyn SecretProvider>]>,
     meter: Option<Arc<dyn Meter>>,
+    key_resolver: Option<Arc<dyn KeyResolver>>,
 }
 
 impl AppState {
@@ -234,6 +235,12 @@ impl AppState {
         self
     }
 
+    /// Also accept keys issued at runtime by `resolver` (see [`KeyResolver`]).
+    pub fn with_key_resolver(mut self, resolver: Arc<dyn KeyResolver>) -> Self {
+        self.key_resolver = Some(resolver);
+        self
+    }
+
     pub fn with_secret_providers(
         config: Config,
         admin: Option<Arc<AdminController>>,
@@ -251,6 +258,7 @@ impl AppState {
             admin,
             secret_providers: providers.into(),
             meter: None,
+            key_resolver: None,
         })
     }
 
@@ -268,6 +276,7 @@ impl AppState {
             admin: None,
             secret_providers: Arc::from(Vec::new()),
             meter: None,
+            key_resolver: None,
         })
     }
 
@@ -490,7 +499,11 @@ async fn handle_request(
 
     // 3. Proxy path
     let mut audit = AuditContext::default();
-    match proxy_request(&rt, req, started, peer_addr, &mut audit, app.meter.as_ref()).await {
+    let extras = Extras {
+        meter: app.meter.as_ref(),
+        key_resolver: app.key_resolver.as_deref(),
+    };
+    match proxy_request(&rt, req, started, peer_addr, &mut audit, extras).await {
         Ok(resp) => resp,
         Err(err) => {
             let latency_ms = started.elapsed().as_millis() as u64;
@@ -614,14 +627,22 @@ fn audit_path(path: &str) -> String {
     format!("{}…", &path[..end])
 }
 
+/// What an embedder plugged into the proxy.
+#[derive(Clone, Copy)]
+struct Extras<'a> {
+    meter: Option<&'a Arc<dyn Meter>>,
+    key_resolver: Option<&'a dyn KeyResolver>,
+}
+
 async fn proxy_request(
     rt: &RuntimeState,
     req: Request<Incoming>,
     started: Instant,
     peer_addr: SocketAddr,
     audit: &mut AuditContext,
-    meter: Option<&Arc<dyn Meter>>,
+    extras: Extras<'_>,
 ) -> Result<Response<ProxyBody>, ProxyError> {
+    let meter = extras.meter;
     // 1. Validate & normalize path BEFORE authentication/routing/policy
     let raw_path = req.uri().path();
     // The URI path never includes the query string.
@@ -632,7 +653,10 @@ async fn proxy_request(
     let method = req.method().clone();
 
     // 2. Authenticate caller (Virtual Key or GCP Service Account OIDC JWT)
-    let auth_caller = rt.authenticator.authenticate(req.headers()).await?;
+    let auth_caller = rt
+        .authenticator
+        .authenticate_with(req.headers(), extras.key_resolver.map(|r| (r, peer_addr)))
+        .await?;
     let caller_cfg = rt.authenticator.caller(auth_caller.caller_index);
     audit.caller = Some(auth_caller.name.clone());
 
