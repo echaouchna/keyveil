@@ -50,6 +50,10 @@ pub enum ProxyError {
     #[error("rate limit exceeded")]
     RateLimited { retry_after_secs: u64 },
 
+    /// Refused by the embedder's [`crate::gate::ClientGate`]: this client may not use the key.
+    #[error("client not allowed: {0}")]
+    ClientNotAllowed(String),
+
     /// Refused by the embedder's [`crate::meter::Meter`] (e.g. a usage budget is spent).
     #[error("usage budget exceeded: {0}")]
     BudgetExceeded(String),
@@ -107,6 +111,11 @@ impl ProxyError {
                 "rate_limited",
                 "Rate limit exceeded",
             ),
+            ProxyError::ClientNotAllowed(_) => (
+                StatusCode::FORBIDDEN,
+                "client_not_allowed",
+                "This program is not allowed to use this key",
+            ),
             ProxyError::BudgetExceeded(_) => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "budget_exceeded",
@@ -145,6 +154,7 @@ impl ProxyError {
             ProxyError::PayloadTooLarge => "payload_too_large".to_string(),
             ProxyError::RequestBodyTimeout => "request_body_timeout".to_string(),
             ProxyError::RateLimited { .. } => "rate_limited".to_string(),
+            ProxyError::ClientNotAllowed(r) => format!("client_not_allowed:{r}"),
             ProxyError::BudgetExceeded(r) => format!("budget_exceeded:{r}"),
             ProxyError::SecretError(r) => format!("secret_error:{r}"),
             ProxyError::UpstreamError(r) => format!("upstream_error:{r}"),

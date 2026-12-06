@@ -3,6 +3,7 @@ pub mod auth;
 pub mod build_info;
 pub mod config;
 pub mod error;
+pub mod gate;
 pub mod http_client;
 pub mod meter;
 pub mod metrics;
