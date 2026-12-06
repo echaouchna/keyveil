@@ -28,6 +28,7 @@ use crate::auth::{AuthMethod, AuthenticatedCaller, Authenticator, KeyResolver};
 use crate::build_info::build_info;
 use crate::config::{Config, InjectConfig};
 use crate::error::{KeyveilError, ProxyError};
+use crate::gate::ClientGate;
 use crate::http_client::{build_http_client, ensure_crypto_provider, HttpClient};
 use crate::meter::{Admission, Meter, MeteredBody, MeteredInfo};
 use crate::metrics::Metrics;
@@ -211,6 +212,7 @@ pub struct AppState {
     secret_providers: Arc<[Arc<dyn SecretProvider>]>,
     meter: Option<Arc<dyn Meter>>,
     key_resolver: Option<Arc<dyn KeyResolver>>,
+    client_gate: Option<Arc<dyn ClientGate>>,
 }
 
 impl AppState {
@@ -241,6 +243,14 @@ impl AppState {
         self
     }
 
+    /// Ask `gate` whether each authenticated request's client may use its caller's key (see
+    /// [`ClientGate`]).
+    #[must_use]
+    pub fn with_client_gate(mut self, gate: Arc<dyn ClientGate>) -> Self {
+        self.client_gate = Some(gate);
+        self
+    }
+
     pub fn with_secret_providers(
         config: Config,
         admin: Option<Arc<AdminController>>,
@@ -259,6 +269,7 @@ impl AppState {
             secret_providers: providers.into(),
             meter: None,
             key_resolver: None,
+            client_gate: None,
         })
     }
 
@@ -277,6 +288,7 @@ impl AppState {
             secret_providers: Arc::from(Vec::new()),
             meter: None,
             key_resolver: None,
+            client_gate: None,
         })
     }
 
@@ -502,6 +514,7 @@ async fn handle_request(
     let extras = Extras {
         meter: app.meter.as_ref(),
         key_resolver: app.key_resolver.as_deref(),
+        client_gate: app.client_gate.as_ref(),
     };
     match proxy_request(&rt, req, started, peer_addr, &mut audit, extras).await {
         Ok(resp) => resp,
@@ -517,6 +530,7 @@ async fn handle_request(
             warn!(
                 peer = %peer_addr,
                 caller = audit.caller.as_deref(),
+                principal = audit.principal.as_deref(),
                 service = audit.service.as_deref(),
                 path = audit.path.as_deref(),
                 method = %method,
@@ -609,6 +623,7 @@ fn host_allowed<B>(req: &Request<B>, allowed: &[String]) -> bool {
 #[derive(Default)]
 struct AuditContext {
     caller: Option<String>,
+    principal: Option<String>,
     service: Option<String>,
     path: Option<String>,
 }
@@ -632,6 +647,7 @@ fn audit_path(path: &str) -> String {
 struct Extras<'a> {
     meter: Option<&'a Arc<dyn Meter>>,
     key_resolver: Option<&'a dyn KeyResolver>,
+    client_gate: Option<&'a Arc<dyn ClientGate>>,
 }
 
 async fn proxy_request(
@@ -659,6 +675,18 @@ async fn proxy_request(
         .await?;
     let caller_cfg = rt.authenticator.caller(auth_caller.caller_index);
     audit.caller = Some(auth_caller.name.clone());
+    audit.principal = Some(auth_caller.principal.clone());
+
+    // 2b. The embedder's say on which clients may use this caller's key. It may inspect the
+    // system, so off the async threads.
+    if let Some(gate) = extras.client_gate {
+        let gate = Arc::clone(gate);
+        let (caller, principal) = (auth_caller.name.clone(), auth_caller.principal.clone());
+        tokio::task::spawn_blocking(move || gate.check(&caller, &principal, peer_addr))
+            .await
+            .map_err(|_| ProxyError::ClientNotAllowed("check failed".into()))?
+            .map_err(ProxyError::ClientNotAllowed)?;
+    }
 
     // 3. Rate limit check per caller
     if let Err(retry_after_secs) = rt.rate_limiter.check(&auth_caller.name) {
