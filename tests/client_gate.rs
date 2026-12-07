@@ -16,7 +16,7 @@ use tokio::net::TcpListener;
 
 use keyveil::auth::{generate_virtual_key, KeyResolver, ResolvedKey};
 use keyveil::config::Config;
-use keyveil::gate::ClientGate;
+use keyveil::gate::{Client, ClientGate};
 use keyveil::http_client::{build_http_client, ensure_crypto_provider};
 use keyveil::proxy::{serve_listener, AppState};
 
@@ -26,11 +26,11 @@ struct Gate {
 }
 
 impl ClientGate for Gate {
-    fn check(&self, caller: &str, principal: &str, peer: SocketAddr) -> Result<(), String> {
+    fn check(&self, caller: &str, principal: &str, client: &Client) -> Result<(), String> {
         self.seen
             .lock()
             .unwrap()
-            .push((caller.into(), principal.into(), peer));
+            .push((caller.into(), principal.into(), client.addr));
         if principal == "run 9" {
             return Err("not the run's program".into());
         }

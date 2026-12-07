@@ -7,6 +7,26 @@
 //! refuses keys used by programs it hasn't allowed.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The client a request came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Client {
+    /// The client's address.
+    pub addr: SocketAddr,
+    /// The connection the request came on: unique for this process's lifetime and never reused,
+    /// unlike the client's port. Requests on one connection share it, so an embedder may work
+    /// out who holds a connection once and remember it for as long as the connection is used.
+    /// Also logged with each request as `connection`.
+    pub connection: u64,
+}
+
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+
+/// A new connection's number.
+pub(crate) fn next_connection() -> u64 {
+    NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Decides whether a client may use an authenticated caller's credentials.
 pub trait ClientGate: Send + Sync {
@@ -17,5 +37,5 @@ pub trait ClientGate: Send + Sync {
     ///
     /// Runs on a blocking thread, so it may inspect the system; keep it fast, as every request
     /// of the caller waits for it.
-    fn check(&self, caller: &str, principal: &str, peer: SocketAddr) -> Result<(), String>;
+    fn check(&self, caller: &str, principal: &str, client: &Client) -> Result<(), String>;
 }

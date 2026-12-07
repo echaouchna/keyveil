@@ -25,8 +25,13 @@ All notable changes to Keyveil are documented in this file.
   credential that matches no configured virtual key; each resolved key acts as a configured
   caller, with its services, rules and rate limit, and logs the resolver's `principal`.
 - `gate::ClientGate` and `AppState::with_client_gate`: an embedder can refuse a request (403,
-  reason `client_not_allowed`) based on which client sent it, after authentication. Rejected
-  requests now also log their `principal` when known.
+  reason `client_not_allowed`) based on which client sent it, after authentication. It gets a
+  `gate::Client`: the client's address and its connection's number, unique and never reused,
+  so the embedder can identify a connection's client once and reuse that for each request on
+  it. Every request now logs its `connection`, and rejected requests their `principal` when
+  known.
+- The upstream connection pool keeps up to 256 idle connections per host (was 32), so bursts
+  of concurrent requests don't keep opening new connections and TLS sessions.
 - `meter`: optional usage metering. `AppState::with_meter` takes a `Meter` that can refuse a
   request before it is forwarded (429 `budget_exceeded`) and is told the token usage each
   response reported (OpenAI, Anthropic and Gemini formats, streamed or not). Usage is read only

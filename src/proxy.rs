@@ -393,11 +393,12 @@ where
                 };
                 let _ = stream.set_nodelay(true);
                 let state = state.clone();
+                let connection = crate::gate::next_connection();
 
                 let svc = service_fn(move |req: Request<Incoming>| {
                     let state = state.clone();
                     async move {
-                        Ok::<_, Infallible>(handle_request(state, req, peer_addr).await)
+                        Ok::<_, Infallible>(handle_request(state, req, peer_addr, connection).await)
                     }
                 });
 
@@ -463,6 +464,7 @@ async fn handle_request(
     app: AppState,
     req: Request<Incoming>,
     peer_addr: SocketAddr,
+    connection: u64,
 ) -> Response<ProxyBody> {
     let started = Instant::now();
     let rt = app.current().await;
@@ -516,7 +518,7 @@ async fn handle_request(
         key_resolver: app.key_resolver.as_deref(),
         client_gate: app.client_gate.as_ref(),
     };
-    match proxy_request(&rt, req, started, peer_addr, &mut audit, extras).await {
+    match proxy_request(&rt, req, started, peer_addr, connection, &mut audit, extras).await {
         Ok(resp) => resp,
         Err(err) => {
             let latency_ms = started.elapsed().as_millis() as u64;
@@ -529,6 +531,7 @@ async fn handle_request(
             // caller/service/path are recorded only when known; never secrets or query strings.
             warn!(
                 peer = %peer_addr,
+                connection,
                 caller = audit.caller.as_deref(),
                 principal = audit.principal.as_deref(),
                 service = audit.service.as_deref(),
@@ -655,6 +658,7 @@ async fn proxy_request(
     req: Request<Incoming>,
     started: Instant,
     peer_addr: SocketAddr,
+    connection: u64,
     audit: &mut AuditContext,
     extras: Extras<'_>,
 ) -> Result<Response<ProxyBody>, ProxyError> {
@@ -682,7 +686,11 @@ async fn proxy_request(
     if let Some(gate) = extras.client_gate {
         let gate = Arc::clone(gate);
         let (caller, principal) = (auth_caller.name.clone(), auth_caller.principal.clone());
-        tokio::task::spawn_blocking(move || gate.check(&caller, &principal, peer_addr))
+        let client = crate::gate::Client {
+            addr: peer_addr,
+            connection,
+        };
+        tokio::task::spawn_blocking(move || gate.check(&caller, &principal, &client))
             .await
             .map_err(|_| ProxyError::ClientNotAllowed("check failed".into()))?
             .map_err(ProxyError::ClientNotAllowed)?;
@@ -872,6 +880,7 @@ async fn proxy_request(
     };
     info!(
         peer = %peer_addr,
+        connection,
         caller = %auth_caller.name,
         principal = %auth_caller.principal,
         auth_method = auth_kind,
