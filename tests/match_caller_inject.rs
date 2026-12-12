@@ -98,7 +98,16 @@ async fn real_key_follows_the_callers_header() {
     ));
     let client = build_http_client::<Full<Bytes>>(Duration::from_secs(5));
 
-    let cases: [(&str, String, &str); 6] = [
+    use base64::Engine;
+    let b64 = |s: String| base64::engine::general_purpose::STANDARD.encode(s);
+    let basic_real = format!("authorization=Basic {}", b64("oauth2:REAL".into()));
+    let cases: [(&str, String, &str); 7] = [
+        // git's `https://oauth2:<key>@host/` URLs: the same user name, the real key.
+        (
+            "authorization",
+            format!("Basic {}", b64(format!("oauth2:{key}"))),
+            basic_real.as_str(),
+        ),
         (
             "authorization",
             format!("Bearer {key}"),

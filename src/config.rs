@@ -850,6 +850,12 @@ pub struct ServiceBinding {
     /// Denied normalized path globs evaluated BEFORE `allow_paths` (e.g. `["/v1/admin/**"]`).
     #[serde(default)]
     pub deny_paths: Vec<String>,
+
+    /// Also allow `POST …/git-upload-pack` when `allow_methods` leaves POST out: git fetches
+    /// (clone, pull) with that request, which only reads. Pushing (`git-receive-pack`) stays
+    /// refused. `deny_paths` and `allow_paths` still apply.
+    #[serde(default)]
+    pub allow_git_fetch: bool,
 }
 
 impl fmt::Debug for ServiceBinding {
@@ -860,6 +866,7 @@ impl fmt::Debug for ServiceBinding {
             .field("allow_methods", &self.allow_methods)
             .field("allow_paths", &self.allow_paths)
             .field("deny_paths", &self.deny_paths)
+            .field("allow_git_fetch", &self.allow_git_fetch)
             .finish()
     }
 }

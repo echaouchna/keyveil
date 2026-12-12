@@ -98,8 +98,12 @@ pub struct AuthenticatedCaller {
 pub struct KeySource {
     /// Lowercase header name, e.g. `authorization` or `x-goog-api-key`.
     pub header: String,
-    /// Literal text before the key, e.g. `"Bearer "`; empty for raw values.
+    /// Literal text before the key, e.g. `"Bearer "`; empty for raw values. `"Basic "` when the
+    /// key was the password of HTTP Basic credentials (see `username`).
     pub prefix: String,
+    /// The user name sent with the key in Basic credentials (`Authorization: Basic
+    /// base64(user:key)`, as git sends `https://user:key@host/` URLs). Not a secret.
+    pub username: Option<String>,
 }
 
 struct CompiledVirtualKey {
@@ -281,6 +285,21 @@ impl Authenticator {
             let standard = header_name == "authorization";
             if let Some(val) = headers.get(header_name).and_then(|v| v.to_str().ok()) {
                 let trimmed = val.trim();
+                // Basic credentials: the key is the password, as git and Terraform send a
+                // `https://user:key@host/` URL. Only the standard header.
+                if standard {
+                    if let Some((user, key)) = basic_credentials(trimmed) {
+                        out.push((
+                            key,
+                            Some(KeySource {
+                                header: header_name.to_string(),
+                                prefix: "Basic ".to_string(),
+                                username: Some(user),
+                            }),
+                        ));
+                        continue;
+                    }
+                }
                 let (prefix, tok) = if let Some(t) = trimmed
                     .strip_prefix("Bearer ")
                     .or_else(|| trimmed.strip_prefix("bearer "))
@@ -300,6 +319,7 @@ impl Authenticator {
                     let source = standard.then(|| KeySource {
                         header: header_name.to_string(),
                         prefix: prefix.to_string(),
+                        username: None,
                     });
                     out.push((t.to_string(), source));
                 }
@@ -317,6 +337,7 @@ impl Authenticator {
                     let source = (name != "x-keyveil-key").then(|| KeySource {
                         header: name.to_ascii_lowercase(),
                         prefix: String::new(),
+                        username: None,
                     });
                     out.push((t.to_string(), source));
                 }
@@ -501,6 +522,31 @@ fn looks_like_jwt(token: &str) -> bool {
         (Some(a), Some(b), Some(c), None) => !a.is_empty() && !b.is_empty() && !c.is_empty(),
         _ => false,
     }
+}
+
+/// `Basic base64(user:password)` with a non-empty password: (user, password). Bounded: a key is
+/// short, and anything longer isn't one.
+fn basic_credentials(value: &str) -> Option<(String, String)> {
+    const MAX: usize = 1024;
+    let encoded = value
+        .strip_prefix("Basic ")
+        .or_else(|| value.strip_prefix("basic "))?
+        .trim();
+    if encoded.is_empty() || encoded.len() > MAX {
+        return None;
+    }
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let text = String::from_utf8(raw).ok()?;
+    let (user, password) = text.split_once(':')?;
+    if password.is_empty()
+        || password.chars().any(char::is_control)
+        || user.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some((user.to_string(), password.to_string()))
 }
 
 fn parse_max_age(header: &str) -> Option<u64> {

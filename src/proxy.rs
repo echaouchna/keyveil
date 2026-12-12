@@ -470,23 +470,34 @@ async fn handle_request(
     let rt = app.current().await;
     let method = req.method().clone();
     let raw_path = req.uri().path().to_string();
+    // git sends the credentials of a `https://user:key@host/` URL only once challenged.
+    let git_client = req
+        .headers()
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ua| ua.starts_with("git/"));
 
     // 0. Optional Host allowlist (DNS-rebinding defense), before any route is served.
-    if !rt.config.security.allowed_hosts.is_empty()
-        && !host_allowed(&req, &rt.config.security.allowed_hosts)
-    {
-        warn!(
-            peer = %peer_addr,
-            method = %method,
-            status = StatusCode::MISDIRECTED_REQUEST.as_u16(),
-            reason = "bad_request:host_not_allowed",
-            latency_ms = started.elapsed().as_millis() as u64,
-            "request rejected"
-        );
-        return json_response(
-            StatusCode::MISDIRECTED_REQUEST,
-            r#"{"error":"misdirected_request","message":"Host not served by this proxy"}"#,
-        );
+    if !rt.config.security.allowed_hosts.is_empty() {
+        let host = request_host(&req);
+        if !host_allowed(host.as_deref(), &rt.config.security.allowed_hosts) {
+            // A valid host name (the URI parser checked its characters), bounded: lets the log
+            // say which name was refused, such as one a container uses for the machine.
+            let host: String = host.unwrap_or_default().chars().take(255).collect();
+            warn!(
+                peer = %peer_addr,
+                host = %host,
+                method = %method,
+                status = StatusCode::MISDIRECTED_REQUEST.as_u16(),
+                reason = "bad_request:host_not_allowed",
+                latency_ms = started.elapsed().as_millis() as u64,
+                "request rejected"
+            );
+            return json_response(
+                StatusCode::MISDIRECTED_REQUEST,
+                r#"{"error":"misdirected_request","message":"Host not served by this proxy"}"#,
+            );
+        }
     }
 
     // 1. Opt-in Passkey Admin UI & API under `/_keyveil/admin*`
@@ -528,10 +539,13 @@ async fn handle_request(
                 _ => {}
             }
             let (status, code, message) = err.client_response();
+            // git asked for the credentials in its URL: its usual first request, not a failure.
+            let challenged = git_client && status == StatusCode::UNAUTHORIZED;
             // caller/service/path are recorded only when known; never secrets or query strings.
             warn!(
                 peer = %peer_addr,
                 connection,
+                challenged,
                 caller = audit.caller.as_deref(),
                 principal = audit.principal.as_deref(),
                 service = audit.service.as_deref(),
@@ -542,7 +556,14 @@ async fn handle_request(
                 latency_ms,
                 "request rejected"
             );
-            json_error_response(&err, status, code, message)
+            let mut resp = json_error_response(&err, status, code, message);
+            if challenged {
+                resp.headers_mut().insert(
+                    http::header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("Basic realm=\"Keyveil\""),
+                );
+            }
+            resp
         }
     }
 }
@@ -599,22 +620,31 @@ fn handle_internal_route(rt: &RuntimeState, method: &Method, path: &str) -> Resp
 
 /// Whether the request's target host (the `Host` header, or the URI authority for
 /// absolute-form and HTTP/2 requests), without port, is one of `allowed`.
-fn host_allowed<B>(req: &Request<B>, allowed: &[String]) -> bool {
+/// The host a request is addressed to, from its URI or Host header. `None` when it names none,
+/// names two different ones, or isn't plain ASCII.
+fn request_host<B>(req: &Request<B>) -> Option<String> {
     let from_header = req
         .headers()
         .get(http::header::HOST)
         .map(|v| v.to_str().ok());
     let host = match (req.uri().authority(), from_header) {
-        (_, Some(None)) => return false, // non-ASCII Host header
-        (Some(a), Some(Some(h))) if !a.as_str().eq_ignore_ascii_case(h) => return false,
+        (_, Some(None)) => return None, // non-ASCII Host header
+        (Some(a), Some(Some(h))) if !a.as_str().eq_ignore_ascii_case(h) => return None,
         (Some(a), _) => a.host().to_string(),
-        (None, Some(Some(h))) => match h.parse::<http::uri::Authority>() {
-            Ok(a) => a.host().to_string(),
-            Err(_) => return false,
-        },
-        (None, None) => return false,
+        (None, Some(Some(h))) => h.parse::<http::uri::Authority>().ok()?.host().to_string(),
+        (None, None) => return None,
     };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    Some(
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string(),
+    )
+}
+
+fn host_allowed(host: Option<&str>, allowed: &[String]) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
     allowed.iter().any(|a| {
         a.trim_start_matches('[')
             .trim_end_matches(']')
@@ -1232,6 +1262,12 @@ fn resolve_inject<'a>(
     match &caller.key_source {
         Some(src) if src.header == "authorization" && src.prefix == "Bearer " => {
             Cow::Owned(InjectConfig::Bearer)
+        }
+        // Basic credentials: the same user name with the real key as the password.
+        Some(src) if src.header == "authorization" && src.prefix == "Basic " => {
+            Cow::Owned(InjectConfig::Basic {
+                username: Some(src.username.clone().unwrap_or_default()),
+            })
         }
         Some(src) => Cow::Owned(InjectConfig::Header {
             name: src.header.clone(),

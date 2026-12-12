@@ -1003,6 +1003,11 @@
         "service"
       ],
       "properties": {
+        "allow_git_fetch": {
+          "description": "Also allow `POST …/git-upload-pack` when `allow_methods` leaves POST out: git fetches (clone, pull) with that request, which only reads. Pushing (`git-receive-pack`) stays refused. `deny_paths` and `allow_paths` still apply.",
+          "default": false,
+          "type": "boolean"
+        },
         "allow_methods": {
           "description": "Allowed HTTP methods (e.g. `[\"GET\", \"POST\"]`). Empty means all methods are allowed.",
           "default": [],

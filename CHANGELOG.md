@@ -11,6 +11,15 @@ All notable changes to Keyveil are documented in this file.
 - `security.allowed_hosts`: serve only requests whose `Host` is one of the listed names
   (421 otherwise), checked before any route including `/_keyveil/*`. Defends loopback
   deployments against DNS rebinding. Empty by default, so existing configs are unaffected.
+  Its "request rejected" event names the refused `host` (at most 255 characters).
+- Virtual keys are also read from `Authorization: Basic` credentials, as the password (git and
+  Terraform send `https://user:<key>@host/` URLs that way). With `inject: match_caller`, the real
+  key goes upstream as Basic with the same user name. A 401 to a git client (`User-Agent: git/…`)
+  carries `WWW-Authenticate: Basic`, without which git never sends the credentials in its URL;
+  its "request rejected" event says `challenged = true`.
+- `allow_git_fetch` on a caller binding: also allow `POST …/git-upload-pack` when
+  `allow_methods` leaves POST out, so a read-only binding can clone and pull. Pushing
+  (`git-receive-pack`) stays refused; `deny_paths` and `allow_paths` still apply.
 - "request rejected" audit events now include `caller`, `service` and `path` when they are
   known at the point of rejection (paths truncated to 256 bytes; never query strings), and
   "proxied request" events include `peer` and `key_header` (the header the virtual key came in).
