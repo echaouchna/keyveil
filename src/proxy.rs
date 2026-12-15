@@ -525,6 +525,7 @@ async fn handle_request(
     // 3. Proxy path
     let mut audit = AuditContext::default();
     let extras = Extras {
+        app: &app,
         meter: app.meter.as_ref(),
         key_resolver: app.key_resolver.as_deref(),
         client_gate: app.client_gate.as_ref(),
@@ -678,10 +679,15 @@ fn audit_path(path: &str) -> String {
 /// What an embedder plugged into the proxy.
 #[derive(Clone, Copy)]
 struct Extras<'a> {
+    app: &'a AppState,
     meter: Option<&'a Arc<dyn Meter>>,
     key_resolver: Option<&'a dyn KeyResolver>,
     client_gate: Option<&'a Arc<dyn ClientGate>>,
 }
+
+/// A client gate that took this long may have waited for something: the request's credentials
+/// are checked again.
+const GATE_HELD: Duration = Duration::from_millis(100);
 
 async fn proxy_request(
     rt: &RuntimeState,
@@ -707,12 +713,12 @@ async fn proxy_request(
         .authenticator
         .authenticate_with(req.headers(), extras.key_resolver.map(|r| (r, peer_addr)))
         .await?;
-    let caller_cfg = rt.authenticator.caller(auth_caller.caller_index);
     audit.caller = Some(auth_caller.name.clone());
     audit.principal = Some(auth_caller.principal.clone());
 
     // 2b. The embedder's say on which clients may use this caller's key. It may inspect the
     // system, so off the async threads.
+    let asked = Instant::now();
     if let Some(gate) = extras.client_gate {
         let gate = Arc::clone(gate);
         let (caller, principal) = (auth_caller.name.clone(), auth_caller.principal.clone());
@@ -725,6 +731,25 @@ async fn proxy_request(
             .map_err(|_| ProxyError::ClientNotAllowed("check failed".into()))?
             .map_err(ProxyError::ClientNotAllowed)?;
     }
+
+    // 2c. The gate may have held the request, say to ask a person. What was true before may not
+    // be now: check the key again, and follow the current configuration from here on.
+    let latest = extras.app.current().await;
+    let (rt, auth_caller) = if std::ptr::eq(Arc::as_ptr(&latest), rt) && asked.elapsed() < GATE_HELD
+    {
+        (rt, auth_caller)
+    } else {
+        let again = latest
+            .authenticator
+            .authenticate_with(req.headers(), extras.key_resolver.map(|r| (r, peer_addr)))
+            .await?;
+        // The gate answered for this caller only.
+        if (&again.name, &again.principal) != (&auth_caller.name, &auth_caller.principal) {
+            return Err(ProxyError::Unauthorized("invalid_credentials"));
+        }
+        (&*latest, again)
+    };
+    let caller_cfg = rt.authenticator.caller(auth_caller.caller_index);
 
     // 3. Rate limit check per caller
     if let Err(retry_after_secs) = rt.rate_limiter.check(&auth_caller.name) {

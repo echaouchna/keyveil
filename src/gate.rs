@@ -36,6 +36,8 @@ pub trait ClientGate: Send + Sync {
     /// is logged, never sent to the client.
     ///
     /// Runs on a blocking thread, so it may inspect the system; keep it fast, as every request
-    /// of the caller waits for it.
+    /// of the caller waits for it. It may also hold a request, say to ask a person: if the
+    /// check was slow or the configuration changed meanwhile, the request's credentials are
+    /// checked again afterwards, and the current configuration applies.
     fn check(&self, caller: &str, principal: &str, client: &Client) -> Result<(), String>;
 }

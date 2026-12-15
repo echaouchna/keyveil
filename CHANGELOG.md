@@ -38,7 +38,9 @@ All notable changes to Keyveil are documented in this file.
   `gate::Client`: the client's address and its connection's number, unique and never reused,
   so the embedder can identify a connection's client once and reuse that for each request on
   it. Every request now logs its `connection`, and rejected requests their `principal` when
-  known.
+  known. A gate may hold a request, for example to ask a person: afterwards the request's
+  credentials are checked again and the current configuration applies, so a key revoked, or a
+  rule changed, in the meantime counts.
 - The upstream connection pool keeps up to 256 idle connections per host (was 32), so bursts
   of concurrent requests don't keep opening new connections and TLS sessions.
 - `meter`: optional usage metering. `AppState::with_meter` takes a `Meter` that can refuse a
