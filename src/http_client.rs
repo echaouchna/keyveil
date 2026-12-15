@@ -31,7 +31,7 @@ where
 
     Client::builder(TokioExecutor::new())
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(32)
+        .pool_max_idle_per_host(256)
         .build(https)
 }
 
@@ -60,7 +60,7 @@ where
 
     Client::builder(TokioExecutor::new())
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(32)
+        .pool_max_idle_per_host(256)
         .build(https)
 }
 

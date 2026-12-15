@@ -393,11 +393,12 @@ where
                 };
                 let _ = stream.set_nodelay(true);
                 let state = state.clone();
+                let connection = crate::gate::next_connection();
 
                 let svc = service_fn(move |req: Request<Incoming>| {
                     let state = state.clone();
                     async move {
-                        Ok::<_, Infallible>(handle_request(state, req, peer_addr).await)
+                        Ok::<_, Infallible>(handle_request(state, req, peer_addr, connection).await)
                     }
                 });
 
@@ -463,28 +464,40 @@ async fn handle_request(
     app: AppState,
     req: Request<Incoming>,
     peer_addr: SocketAddr,
+    connection: u64,
 ) -> Response<ProxyBody> {
     let started = Instant::now();
     let rt = app.current().await;
     let method = req.method().clone();
     let raw_path = req.uri().path().to_string();
+    // git sends the credentials of a `https://user:key@host/` URL only once challenged.
+    let git_client = req
+        .headers()
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ua| ua.starts_with("git/"));
 
     // 0. Optional Host allowlist (DNS-rebinding defense), before any route is served.
-    if !rt.config.security.allowed_hosts.is_empty()
-        && !host_allowed(&req, &rt.config.security.allowed_hosts)
-    {
-        warn!(
-            peer = %peer_addr,
-            method = %method,
-            status = StatusCode::MISDIRECTED_REQUEST.as_u16(),
-            reason = "bad_request:host_not_allowed",
-            latency_ms = started.elapsed().as_millis() as u64,
-            "request rejected"
-        );
-        return json_response(
-            StatusCode::MISDIRECTED_REQUEST,
-            r#"{"error":"misdirected_request","message":"Host not served by this proxy"}"#,
-        );
+    if !rt.config.security.allowed_hosts.is_empty() {
+        let host = request_host(&req);
+        if !host_allowed(host.as_deref(), &rt.config.security.allowed_hosts) {
+            // A valid host name (the URI parser checked its characters), bounded: lets the log
+            // say which name was refused, such as one a container uses for the machine.
+            let host: String = host.unwrap_or_default().chars().take(255).collect();
+            warn!(
+                peer = %peer_addr,
+                host = %host,
+                method = %method,
+                status = StatusCode::MISDIRECTED_REQUEST.as_u16(),
+                reason = "bad_request:host_not_allowed",
+                latency_ms = started.elapsed().as_millis() as u64,
+                "request rejected"
+            );
+            return json_response(
+                StatusCode::MISDIRECTED_REQUEST,
+                r#"{"error":"misdirected_request","message":"Host not served by this proxy"}"#,
+            );
+        }
     }
 
     // 1. Opt-in Passkey Admin UI & API under `/_keyveil/admin*`
@@ -512,11 +525,12 @@ async fn handle_request(
     // 3. Proxy path
     let mut audit = AuditContext::default();
     let extras = Extras {
+        app: &app,
         meter: app.meter.as_ref(),
         key_resolver: app.key_resolver.as_deref(),
         client_gate: app.client_gate.as_ref(),
     };
-    match proxy_request(&rt, req, started, peer_addr, &mut audit, extras).await {
+    match proxy_request(&rt, req, started, peer_addr, connection, &mut audit, extras).await {
         Ok(resp) => resp,
         Err(err) => {
             let latency_ms = started.elapsed().as_millis() as u64;
@@ -526,9 +540,13 @@ async fn handle_request(
                 _ => {}
             }
             let (status, code, message) = err.client_response();
+            // git asked for the credentials in its URL: its usual first request, not a failure.
+            let challenged = git_client && status == StatusCode::UNAUTHORIZED;
             // caller/service/path are recorded only when known; never secrets or query strings.
             warn!(
                 peer = %peer_addr,
+                connection,
+                challenged,
                 caller = audit.caller.as_deref(),
                 principal = audit.principal.as_deref(),
                 service = audit.service.as_deref(),
@@ -539,7 +557,14 @@ async fn handle_request(
                 latency_ms,
                 "request rejected"
             );
-            json_error_response(&err, status, code, message)
+            let mut resp = json_error_response(&err, status, code, message);
+            if challenged {
+                resp.headers_mut().insert(
+                    http::header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("Basic realm=\"Keyveil\""),
+                );
+            }
+            resp
         }
     }
 }
@@ -596,22 +621,31 @@ fn handle_internal_route(rt: &RuntimeState, method: &Method, path: &str) -> Resp
 
 /// Whether the request's target host (the `Host` header, or the URI authority for
 /// absolute-form and HTTP/2 requests), without port, is one of `allowed`.
-fn host_allowed<B>(req: &Request<B>, allowed: &[String]) -> bool {
+/// The host a request is addressed to, from its URI or Host header. `None` when it names none,
+/// names two different ones, or isn't plain ASCII.
+fn request_host<B>(req: &Request<B>) -> Option<String> {
     let from_header = req
         .headers()
         .get(http::header::HOST)
         .map(|v| v.to_str().ok());
     let host = match (req.uri().authority(), from_header) {
-        (_, Some(None)) => return false, // non-ASCII Host header
-        (Some(a), Some(Some(h))) if !a.as_str().eq_ignore_ascii_case(h) => return false,
+        (_, Some(None)) => return None, // non-ASCII Host header
+        (Some(a), Some(Some(h))) if !a.as_str().eq_ignore_ascii_case(h) => return None,
         (Some(a), _) => a.host().to_string(),
-        (None, Some(Some(h))) => match h.parse::<http::uri::Authority>() {
-            Ok(a) => a.host().to_string(),
-            Err(_) => return false,
-        },
-        (None, None) => return false,
+        (None, Some(Some(h))) => h.parse::<http::uri::Authority>().ok()?.host().to_string(),
+        (None, None) => return None,
     };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    Some(
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string(),
+    )
+}
+
+fn host_allowed(host: Option<&str>, allowed: &[String]) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
     allowed.iter().any(|a| {
         a.trim_start_matches('[')
             .trim_end_matches(']')
@@ -645,16 +679,22 @@ fn audit_path(path: &str) -> String {
 /// What an embedder plugged into the proxy.
 #[derive(Clone, Copy)]
 struct Extras<'a> {
+    app: &'a AppState,
     meter: Option<&'a Arc<dyn Meter>>,
     key_resolver: Option<&'a dyn KeyResolver>,
     client_gate: Option<&'a Arc<dyn ClientGate>>,
 }
+
+/// A client gate that took this long may have waited for something: the request's credentials
+/// are checked again.
+const GATE_HELD: Duration = Duration::from_millis(100);
 
 async fn proxy_request(
     rt: &RuntimeState,
     req: Request<Incoming>,
     started: Instant,
     peer_addr: SocketAddr,
+    connection: u64,
     audit: &mut AuditContext,
     extras: Extras<'_>,
 ) -> Result<Response<ProxyBody>, ProxyError> {
@@ -673,20 +713,43 @@ async fn proxy_request(
         .authenticator
         .authenticate_with(req.headers(), extras.key_resolver.map(|r| (r, peer_addr)))
         .await?;
-    let caller_cfg = rt.authenticator.caller(auth_caller.caller_index);
     audit.caller = Some(auth_caller.name.clone());
     audit.principal = Some(auth_caller.principal.clone());
 
     // 2b. The embedder's say on which clients may use this caller's key. It may inspect the
     // system, so off the async threads.
+    let asked = Instant::now();
     if let Some(gate) = extras.client_gate {
         let gate = Arc::clone(gate);
         let (caller, principal) = (auth_caller.name.clone(), auth_caller.principal.clone());
-        tokio::task::spawn_blocking(move || gate.check(&caller, &principal, peer_addr))
+        let client = crate::gate::Client {
+            addr: peer_addr,
+            connection,
+        };
+        tokio::task::spawn_blocking(move || gate.check(&caller, &principal, &client))
             .await
             .map_err(|_| ProxyError::ClientNotAllowed("check failed".into()))?
             .map_err(ProxyError::ClientNotAllowed)?;
     }
+
+    // 2c. The gate may have held the request, say to ask a person. What was true before may not
+    // be now: check the key again, and follow the current configuration from here on.
+    let latest = extras.app.current().await;
+    let (rt, auth_caller) = if std::ptr::eq(Arc::as_ptr(&latest), rt) && asked.elapsed() < GATE_HELD
+    {
+        (rt, auth_caller)
+    } else {
+        let again = latest
+            .authenticator
+            .authenticate_with(req.headers(), extras.key_resolver.map(|r| (r, peer_addr)))
+            .await?;
+        // The gate answered for this caller only.
+        if (&again.name, &again.principal) != (&auth_caller.name, &auth_caller.principal) {
+            return Err(ProxyError::Unauthorized("invalid_credentials"));
+        }
+        (&*latest, again)
+    };
+    let caller_cfg = rt.authenticator.caller(auth_caller.caller_index);
 
     // 3. Rate limit check per caller
     if let Err(retry_after_secs) = rt.rate_limiter.check(&auth_caller.name) {
@@ -872,6 +935,7 @@ async fn proxy_request(
     };
     info!(
         peer = %peer_addr,
+        connection,
         caller = %auth_caller.name,
         principal = %auth_caller.principal,
         auth_method = auth_kind,
@@ -1223,6 +1287,12 @@ fn resolve_inject<'a>(
     match &caller.key_source {
         Some(src) if src.header == "authorization" && src.prefix == "Bearer " => {
             Cow::Owned(InjectConfig::Bearer)
+        }
+        // Basic credentials: the same user name with the real key as the password.
+        Some(src) if src.header == "authorization" && src.prefix == "Basic " => {
+            Cow::Owned(InjectConfig::Basic {
+                username: Some(src.username.clone().unwrap_or_default()),
+            })
         }
         Some(src) => Cow::Owned(InjectConfig::Header {
             name: src.header.clone(),

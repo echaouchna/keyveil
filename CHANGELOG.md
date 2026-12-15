@@ -11,6 +11,15 @@ All notable changes to Keyveil are documented in this file.
 - `security.allowed_hosts`: serve only requests whose `Host` is one of the listed names
   (421 otherwise), checked before any route including `/_keyveil/*`. Defends loopback
   deployments against DNS rebinding. Empty by default, so existing configs are unaffected.
+  Its "request rejected" event names the refused `host` (at most 255 characters).
+- Virtual keys are also read from `Authorization: Basic` credentials, as the password (git and
+  Terraform send `https://user:<key>@host/` URLs that way). With `inject: match_caller`, the real
+  key goes upstream as Basic with the same user name. A 401 to a git client (`User-Agent: git/…`)
+  carries `WWW-Authenticate: Basic`, without which git never sends the credentials in its URL;
+  its "request rejected" event says `challenged = true`.
+- `allow_git_fetch` on a caller binding: also allow `POST …/git-upload-pack` when
+  `allow_methods` leaves POST out, so a read-only binding can clone and pull. Pushing
+  (`git-receive-pack`) stays refused; `deny_paths` and `allow_paths` still apply.
 - "request rejected" audit events now include `caller`, `service` and `path` when they are
   known at the point of rejection (paths truncated to 256 bytes; never query strings), and
   "proxied request" events include `peer` and `key_header` (the header the virtual key came in).
@@ -25,8 +34,15 @@ All notable changes to Keyveil are documented in this file.
   credential that matches no configured virtual key; each resolved key acts as a configured
   caller, with its services, rules and rate limit, and logs the resolver's `principal`.
 - `gate::ClientGate` and `AppState::with_client_gate`: an embedder can refuse a request (403,
-  reason `client_not_allowed`) based on which client sent it, after authentication. Rejected
-  requests now also log their `principal` when known.
+  reason `client_not_allowed`) based on which client sent it, after authentication. It gets a
+  `gate::Client`: the client's address and its connection's number, unique and never reused,
+  so the embedder can identify a connection's client once and reuse that for each request on
+  it. Every request now logs its `connection`, and rejected requests their `principal` when
+  known. A gate may hold a request, for example to ask a person: afterwards the request's
+  credentials are checked again and the current configuration applies, so a key revoked, or a
+  rule changed, in the meantime counts.
+- The upstream connection pool keeps up to 256 idle connections per host (was 32), so bursts
+  of concurrent requests don't keep opening new connections and TLS sessions.
 - `meter`: optional usage metering. `AppState::with_meter` takes a `Meter` that can refuse a
   request before it is forwarded (429 `budget_exceeded`) and is told the token usage each
   response reported (OpenAI, Anthropic and Gemini formats, streamed or not). Usage is read only

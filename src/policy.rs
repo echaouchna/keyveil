@@ -266,8 +266,12 @@ fn strip_matching_prefix(config: &Config, service_name: &str, normalized_path: &
 }
 
 fn enforce_policy(binding: &ServiceBinding, method: &Method, path: &str) -> Result<(), ProxyError> {
+    // git fetches with a POST that only reads; see `ServiceBinding::allow_git_fetch`.
+    let git_fetch =
+        binding.allow_git_fetch && method == Method::POST && path.ends_with("/git-upload-pack");
+
     // Method allowlist
-    if !binding.allow_methods.is_empty() {
+    if !binding.allow_methods.is_empty() && !git_fetch {
         let req_m = method.as_str();
         let allowed = binding
             .allow_methods
