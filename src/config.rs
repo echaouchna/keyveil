@@ -224,6 +224,12 @@ pub struct SecurityConfig {
     /// e.g. `["127.0.0.1", "localhost", "::1"]`. Empty (default) accepts any host.
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
+
+    /// Host names a web page must never reach: a request addressed to one of them that carries
+    /// `Origin` or `Sec-Fetch-*` (sent by browsers) gets 421. For names a hostile network's DNS
+    /// could point at this machine, such as the ones containers use to reach it.
+    #[serde(default)]
+    pub no_browser_hosts: Vec<String>,
 }
 
 impl Default for SecurityConfig {
@@ -239,6 +245,7 @@ impl Default for SecurityConfig {
             service_header: default_service_header(),
             enable_path_routing: true,
             allowed_hosts: Vec::new(),
+            no_browser_hosts: Vec::new(),
         }
     }
 }
@@ -927,14 +934,25 @@ impl Config {
         for scheme in extra_schemes {
             validate_custom_secret_scheme(scheme)?;
         }
-        for h in &self.security.allowed_hosts {
+        for (field, h) in self
+            .security
+            .allowed_hosts
+            .iter()
+            .map(|h| ("allowed_hosts", h))
+            .chain(
+                self.security
+                    .no_browser_hosts
+                    .iter()
+                    .map(|h| ("no_browser_hosts", h)),
+            )
+        {
             if h.is_empty()
                 || h.len() > 253
                 || h.chars()
                     .any(|c| c.is_whitespace() || c.is_control() || c == '/')
             {
                 return Err(KeyveilError::Config(format!(
-                    "security.allowed_hosts entry '{h}' must be a bare host name or IP address"
+                    "security.{field} entry '{h}' must be a bare host name or IP address"
                 )));
             }
         }

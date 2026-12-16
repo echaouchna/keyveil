@@ -82,12 +82,41 @@ pub fn sanitize_and_normalize_path(raw_path: &str) -> Result<String, ProxyError>
     let mut out = String::with_capacity(raw_path.len());
     for seg in segments {
         out.push('/');
-        out.push_str(seg);
+        out.push_str(&decode_unreserved(seg));
     }
     if trailing_slash {
         out.push('/');
     }
     Ok(out)
+}
+
+/// Decode `%XX` escapes of letters, digits and `-` `.` `_` `~`, which mean the same as the
+/// character itself (RFC 3986, 6.2.2.2): so `/v1/fine_%74uning` is matched, and sent, as
+/// `/v1/fine_tuning`. Other escapes stay as they are.
+fn decode_unreserved(seg: &str) -> std::borrow::Cow<'_, str> {
+    if !seg.contains('%') {
+        return seg.into();
+    }
+    let b = seg.as_bytes();
+    let mut out = String::with_capacity(seg.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok();
+            if let Some(c) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_' | b'~') {
+                    out.push(c as char);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        // `seg` is a str and '%' is ASCII, so this is a char boundary.
+        let ch = seg[i..].chars().next().unwrap_or_default();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out.into()
 }
 
 /// Resolve which upstream service, secret, injection mode, and upstream path apply to this request.
@@ -304,8 +333,14 @@ fn enforce_policy(binding: &ServiceBinding, method: &Method, path: &str) -> Resu
 /// - `**` matches zero or more characters including `/`
 /// - `*` matches zero or more characters EXCEPT `/`
 /// - `?` matches any single character EXCEPT `/`
+///
+/// `prefix/**` also matches `prefix` itself: a rule for everything under `/user/keys` covers
+/// `/user/keys`, the collection, too.
 pub fn path_glob_match(pattern: &str, text: &str) -> bool {
     glob_iterative(pattern, text, true)
+        || pattern
+            .strip_suffix("/**")
+            .is_some_and(|base| !base.is_empty() && glob_iterative(base, text, true))
 }
 
 /// Simple glob matcher where `*` matches any sequence of characters (e.g. for emails).

@@ -376,3 +376,28 @@ fn webauthn_challenge_map_bounded_against_memory_dos() {
         .create_challenge(ChallengeKind::Authentication, None)
         .is_err());
 }
+
+#[test]
+fn deny_rules_cover_the_collection_and_encoded_spellings() {
+    use keyveil::policy::{path_glob_match, sanitize_and_normalize_path};
+    // `/**` covers the collection itself, not just what's under it, nor its neighbours.
+    assert!(path_glob_match("/user/keys/**", "/user/keys"));
+    assert!(path_glob_match("/user/keys/**", "/user/keys/1"));
+    assert!(path_glob_match(
+        "/repos/*/*/actions/secrets/**",
+        "/repos/a/b/actions/secrets"
+    ));
+    assert!(!path_glob_match("/user/keys/**", "/user/keysx"));
+    assert!(!path_glob_match("/user/keys/**", "/user"));
+    // Encoded letters mean the letters, and are what's sent.
+    let n = |p: &str| sanitize_and_normalize_path(p).unwrap();
+    assert_eq!(n("/v1/fine_%74uning/jobs"), "/v1/fine_tuning/jobs");
+    assert_eq!(n("/api/v1/k%65ys/%7Eme"), "/api/v1/keys/~me");
+    assert!(path_glob_match(
+        "/v1/fine_tuning/**",
+        &n("/v1/%66ine_tuning/jobs")
+    ));
+    // Anything else stays encoded; broken escapes are left alone.
+    assert_eq!(n("/a%20b/c%3Ad/%zz/%4"), "/a%20b/c%3Ad/%zz/%4");
+    assert_eq!(n("/caf%C3%A9/é"), "/caf%C3%A9/é");
+}

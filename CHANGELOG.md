@@ -12,6 +12,10 @@ All notable changes to Keyveil are documented in this file.
   (421 otherwise), checked before any route including `/_keyveil/*`. Defends loopback
   deployments against DNS rebinding. Empty by default, so existing configs are unaffected.
   Its "request rejected" event names the refused `host` (at most 255 characters).
+- `security.no_browser_hosts`: host names a web page must never reach. A request addressed to
+  one of them that carries `Origin` or `Sec-Fetch-*` (sent by browsers) gets 421, logged as
+  `bad_request:browser_on_machine_host`. For names a hostile network's DNS could point at the
+  machine, such as `host.docker.internal`. Empty by default.
 - Virtual keys are also read from `Authorization: Basic` credentials, as the password (git and
   Terraform send `https://user:<key>@host/` URLs that way). With `inject: match_caller`, the real
   key goes upstream as Basic with the same user name. A 401 to a git client (`User-Agent: git/…`)
@@ -41,6 +45,10 @@ All notable changes to Keyveil are documented in this file.
   known. A gate may hold a request, for example to ask a person: afterwards the request's
   credentials are checked again and the current configuration applies, so a key revoked, or a
   rule changed, in the meantime counts.
+- Path rules: `prefix/**` also matches `prefix` itself, so a deny rule for everything under
+  `/user/keys` covers `/user/keys` too. Percent-encoded letters, digits and `-._~` in a path are
+  decoded before rules are checked and sent decoded, so `/v1/fine_%74uning` can't get past a rule
+  for `/v1/fine_tuning/**`.
 - The upstream connection pool keeps up to 256 idle connections per host (was 32), so bursts
   of concurrent requests don't keep opening new connections and TLS sessions.
 - `meter`: optional usage metering. `AppState::with_meter` takes a `Meter` that can refuse a

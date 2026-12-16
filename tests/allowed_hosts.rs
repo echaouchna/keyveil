@@ -104,3 +104,54 @@ fn malformed_entries_are_rejected() {
         );
     }
 }
+
+#[tokio::test]
+async fn web_pages_cannot_use_machine_host_names() {
+    let (_, hash) = generate_virtual_key("kvk");
+    let cfg = Config::from_yaml_str(&format!(
+        r#"
+security:
+  allowed_hosts: ["127.0.0.1", "host.docker.internal"]
+  no_browser_hosts: ["host.docker.internal"]
+services:
+  demo:
+    upstream: "http://127.0.0.1:9"
+    secret: "static://demo"
+    inject:
+      type: bearer
+callers:
+  - name: "app"
+    virtual_key_hash: "{hash}"
+    services:
+      - service: demo
+"#
+    ))
+    .expect("valid config");
+    let port = start(cfg).await;
+    let req = |host: &str, extra: &str| {
+        format!("GET /_keyveil/healthz HTTP/1.1\r\nhost: {host}\r\n{extra}")
+    };
+    // A program in a container: served.
+    assert!(status(port, &req("host.docker.internal", ""))
+        .await
+        .contains(" 200 "));
+    // A web page that rebound the name: refused, however it shows itself.
+    for browser in [
+        "origin: https://evil.example\r\n",
+        "sec-fetch-site: cross-site\r\n",
+        "Sec-Fetch-Mode: no-cors\r\n",
+    ] {
+        assert!(
+            status(port, &req("host.docker.internal:7777", browser))
+                .await
+                .contains(" 421 "),
+            "{browser:?} must be refused"
+        );
+    }
+    // The loopback name itself stays usable from a browser (e.g. the home page).
+    assert!(
+        status(port, &req("127.0.0.1", "origin: http://127.0.0.1\r\n"))
+            .await
+            .contains(" 200 ")
+    );
+}

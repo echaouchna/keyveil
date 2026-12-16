@@ -500,6 +500,27 @@ async fn handle_request(
         }
     }
 
+    // 0b. Names a web page must never use: refuse anything a browser sent to them.
+    if !rt.config.security.no_browser_hosts.is_empty() && from_browser(req.headers()) {
+        let host = request_host(&req);
+        if host_allowed(host.as_deref(), &rt.config.security.no_browser_hosts) {
+            let host: String = host.unwrap_or_default().chars().take(255).collect();
+            warn!(
+                peer = %peer_addr,
+                host = %host,
+                method = %method,
+                status = StatusCode::MISDIRECTED_REQUEST.as_u16(),
+                reason = "bad_request:browser_on_machine_host",
+                latency_ms = started.elapsed().as_millis() as u64,
+                "request rejected"
+            );
+            return json_response(
+                StatusCode::MISDIRECTED_REQUEST,
+                r#"{"error":"misdirected_request","message":"Host not served to web pages"}"#,
+            );
+        }
+    }
+
     // 1. Opt-in Passkey Admin UI & API under `/_keyveil/admin*`
     if raw_path == "/_keyveil/admin" || raw_path.starts_with("/_keyveil/admin/") {
         if let Some(admin) = app.admin() {
@@ -640,6 +661,13 @@ fn request_host<B>(req: &Request<B>) -> Option<String> {
             .trim_end_matches(']')
             .to_string(),
     )
+}
+
+/// Sent by a browser: web pages can't leave out `Origin` on cross-site requests, and browsers add
+/// `Sec-Fetch-*` to every request they make.
+fn from_browser(headers: &http::HeaderMap) -> bool {
+    headers.contains_key(http::header::ORIGIN)
+        || headers.keys().any(|k| k.as_str().starts_with("sec-fetch-"))
 }
 
 fn host_allowed(host: Option<&str>, allowed: &[String]) -> bool {
